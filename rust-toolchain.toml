@@ -1,0 +1,5 @@
+# The toolchain CI and every contributor build with. Renovate proposes new versions.
+[toolchain]
+channel = "1.97.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

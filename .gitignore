@@ -1,0 +1,29 @@
+# Local environment files; commit examples, never secrets.
+.env
+.env.*
+!.env.example
+
+# Local assistant and editor state.
+.claude/settings.local.json
+/.claude/worktrees/
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Operating system files.
+.DS_Store
+Thumbs.db
+
+# Node.js dependencies and package-manager caches.
+node_modules/
+.pnpm-store/
+.npm/
+
+# Rust and Tauri build outputs, and the schemas Tauri generates on each build.
+src-tauri/target/
+src-tauri/gen/
+
+# Package-manager logs.
+npm-debug.log*
+pnpm-debug.log*

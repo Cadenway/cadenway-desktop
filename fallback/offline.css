@@ -1,0 +1,104 @@
+/* The colors of the mockup's light and dark themes; the page follows the system theme. */
+:root {
+  color-scheme: light dark;
+  --background: #ffffff;
+  --foreground: #18181b;
+  --muted: #71717a;
+  --accent: #f4f4f5;
+  --border: #e4e4e7;
+  --brand: #7c3aed;
+  font-family:
+    Inter,
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    Roboto,
+    sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #09090b;
+    --foreground: #fafafa;
+    --muted: #a1a1aa;
+    --accent: #27272a;
+    --border: #27272a;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  display: grid;
+  place-items: center;
+  background: var(--background);
+  color: var(--foreground);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.offline {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  max-width: 420px;
+  padding: 24px;
+  text-align: center;
+}
+
+.mark {
+  width: 48px;
+  height: 48px;
+  color: var(--brand);
+}
+
+h1 {
+  margin: 8px 0 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.detail {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.countdown {
+  margin: 0;
+  min-height: 1.5em;
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.retry {
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.retry:hover {
+  background: var(--accent);
+}
+
+.retry:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}

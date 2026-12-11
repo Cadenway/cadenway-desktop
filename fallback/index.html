@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Cadenway</title>
+    <link rel="stylesheet" href="offline.css" />
+    <script type="module" src="offline.js"></script>
+  </head>
+  <body>
+    <main class="offline" aria-labelledby="offline-title">
+      <svg class="mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        <path
+          d="M12 21.6c-3.6-3.4-7.2-7.2-7.2-11.6a7.2 7.2 0 0 1 14.4 0c0 2.2-.9 4.3-2.3 6.3"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="3.3"
+          stroke-linecap="round"
+        />
+        <circle cx="12" cy="10" r="2.6" fill="currentColor" />
+      </svg>
+      <h1 id="offline-title" data-message="title">Connecting to Cadenway</h1>
+      <p class="detail" role="status" aria-live="polite" data-message="connecting">
+        Opening your workspace.
+      </p>
+      <p class="countdown"></p>
+      <button type="button" class="retry" hidden data-message="retry">Try again</button>
+    </main>
+  </body>
+</html>

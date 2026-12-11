@@ -1,0 +1,18 @@
+# cargo deny check advisories bans sources, run by CI. Licenses are reviewed with each dependency
+# change rather than checked here: the shell is proprietary and ships no copyleft obligation test.
+
+[advisories]
+# Unmaintained crates are reported only when the shell uses them directly; Tauri's own transitive
+# GTK 3 bindings on Linux are tracked upstream.
+unmaintained = "workspace"
+yanked = "deny"
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

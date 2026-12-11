@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "offline-page",
+  "description": "The bundled offline page may ask the shell to probe and open the application; nothing else may call the shell.",
+  "windows": ["main"],
+  "permissions": ["allow-connect"]
+}
