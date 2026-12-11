@@ -1,0 +1,8 @@
+{
+  "name": "cadenway-desktop",
+  "version": "0.1.0",
+  "description": "cadenway-desktop tooling: 3 cw-desktop-* agents (shell builder, read-only security auditor and .github maintainer), 4 /cw-* commands, 8 path-scoped rules, 4 skills, and the guard, git-guard and format hooks. The plugin root is this .claude/ folder; the hooks only act inside a cadenway-desktop checkout.",
+  "author": {
+    "name": "Valentin FORTIN"
+  }
+}

@@ -1,0 +1,21 @@
+---
+paths:
+  - '.github/**'
+---
+
+# GitHub files
+
+- Own this checkout's GitHub README, community files, templates, code owners and workflows.
+  Cadenway has no organization `.github` repository or cross-repository reusable workflows.
+  Keep workflows complete here. Duplication is deliberate, as for Prettier and commitlint.
+- Every job declares minimal `permissions:`; third-party actions are pinned to a full commit SHA with
+  the version in a comment; event data reaches `run:` only through `env:`; no `pull_request_target`.
+- The build matrix covers Linux, Windows and macOS: a change that compiles on one system only is
+  not done. Debug builds without bundles run on pull requests; installers, signing and publication
+  belong to the release workflow alone.
+- Signing material (Apple and Windows certificates, the updater key) lives in the `release`
+  environment and reaches a step only through `env:`. A workflow never prints or uploads it.
+- A workflow that writes to another repository (offering a version through `cadenway-ops`) uses the
+  organization GitHub App token inside a protected environment, never a personal token.
+- Keep the code of conduct, security policy and issue and PR templates aligned by submitting
+  changes through each affected repository's own PR.
