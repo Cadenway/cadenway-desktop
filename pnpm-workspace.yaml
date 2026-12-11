@@ -1,0 +1,7 @@
+packages:
+  - '.'
+
+# Disable pnpm's default release-age delay.
+minimumReleaseAge: 0
+# Refuse a package version with weaker trust evidence than an earlier release.
+trustPolicy: no-downgrade

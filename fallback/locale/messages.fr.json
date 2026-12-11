@@ -1,0 +1,9 @@
+{
+  "title": "Connexion à Cadenway",
+  "connecting": "Ouverture de votre espace de travail.",
+  "unreachable": "Cadenway est injoignable. Vérifiez votre connexion ; l’application réessaie d’elle-même.",
+  "unavailable": "Cadenway est momentanément indisponible. L’application réessaie d’elle-même.",
+  "failed": "Cadenway n’a pas pu s’ouvrir. Réessayez, ou redémarrez l’application.",
+  "nextAttempt": "Prochaine tentative dans {seconds} s.",
+  "retry": "Réessayer"
+}

@@ -1,0 +1,10 @@
+# Generated trees and files owned by a tool.
+src-tauri/target/
+src-tauri/gen/
+src-tauri/icons/
+pnpm-lock.yaml
+CHANGELOG.md
+
+# Agent tooling: .codex mirrors .claude byte for byte, so neither is reformatted.
+.claude/
+.codex/
