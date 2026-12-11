@@ -6,6 +6,13 @@
 /** Seconds before each new attempt after a failure; the last one repeats. */
 const RETRY_DELAYS = [5, 15, 60];
 
+/**
+ * Seconds this page may stay after the shell accepted to open the application. The shell only
+ * queues the navigation: an answer that does not replace the page (a 204, a redirect the webview
+ * cancels) leaves the person here, so the retries come back.
+ */
+const NAVIGATION_GRACE = 30;
+
 /** Messages shown for each refusal reason of the `connect` command. */
 const REASON_MESSAGES = {
   unreachable: 'unreachable',
@@ -65,6 +72,10 @@ async function connect() {
   try {
     await window.__TAURI_INTERNALS__.invoke('connect');
     failures = 0;
+    timer = setTimeout(() => {
+      failures += 1;
+      showFailure('navigation');
+    }, NAVIGATION_GRACE * 1000);
   } catch (error) {
     failures += 1;
     showFailure(error?.reason);

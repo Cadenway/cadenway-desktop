@@ -32,7 +32,10 @@ pub fn run() {
         // and exits instead of opening another one.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| focus_main_window(app)))
         .plugin(tauri_plugin_window_state::Builder::default().build())
-        .plugin(tauri_plugin_opener::init())
+        // The plugin's own handling of `target="_blank"` clicks calls its `open_url` command, which
+        // remote pages are not allowed to invoke: the click would be lost. Off, the click reaches
+        // `on_new_window`, which opens allowed links from Rust without any remote IPC.
+        .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
         .invoke_handler(tauri::generate_handler![connect::connect])
         .setup(|app| {
             let override_url = if cfg!(debug_assertions) {

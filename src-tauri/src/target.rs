@@ -22,29 +22,34 @@ pub struct AppTarget {
 }
 
 /// Why a configured address cannot be the shell's target.
+///
+/// The rejected value is never kept: an address refused for carrying credentials would otherwise
+/// print them in the startup error and its logs.
 #[derive(Debug, PartialEq, Eq)]
 pub enum TargetError {
     /// The configuration has no `plugins.cadenway.appUrl` string.
     Missing,
     /// The value is not an absolute URL.
-    Invalid(String),
+    Invalid,
     /// The address is not `https`, or plain `http` outside a debug build on a loopback host.
-    InsecureScheme(String),
+    InsecureScheme,
     /// The address carries a user name, a password, a query or a fragment.
-    UnexpectedParts(String),
+    UnexpectedParts,
 }
 
 impl fmt::Display for TargetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing => write!(f, "plugins.{CONFIG_KEY}.appUrl is missing"),
-            Self::Invalid(value) => write!(f, "{value} is not an absolute URL"),
-            Self::InsecureScheme(value) => {
-                write!(f, "{value} must use https (http only on a loopback host in a debug build)")
-            }
-            Self::UnexpectedParts(value) => {
-                write!(f, "{value} must not carry credentials, a query or a fragment")
-            }
+            Self::Invalid => write!(f, "the application address is not an absolute URL"),
+            Self::InsecureScheme => write!(
+                f,
+                "the application address must use https (http only on a loopback host in a debug build)"
+            ),
+            Self::UnexpectedParts => write!(
+                f,
+                "the application address must not carry credentials, a query or a fragment"
+            ),
         }
     }
 }
@@ -70,21 +75,21 @@ impl AppTarget {
 
     /// Parses and checks an address; `allow_loopback_http` admits `http` on a loopback host.
     pub fn parse(value: &str, allow_loopback_http: bool) -> Result<Self, TargetError> {
-        let url = Url::parse(value).map_err(|_| TargetError::Invalid(value.to_owned()))?;
+        let url = Url::parse(value).map_err(|_| TargetError::Invalid)?;
         let secure = url.scheme() == "https";
         let loopback_http = allow_loopback_http && url.scheme() == "http" && is_loopback(&url);
         if !secure && !loopback_http {
-            return Err(TargetError::InsecureScheme(value.to_owned()));
+            return Err(TargetError::InsecureScheme);
         }
         if url.host_str().is_none_or(str::is_empty) {
-            return Err(TargetError::Invalid(value.to_owned()));
+            return Err(TargetError::Invalid);
         }
         if !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
             || url.fragment().is_some()
         {
-            return Err(TargetError::UnexpectedParts(value.to_owned()));
+            return Err(TargetError::UnexpectedParts);
         }
         Ok(Self { url })
     }
@@ -148,15 +153,15 @@ mod tests {
         assert!(AppTarget::parse("http://[::1]:4200", true).is_ok());
         assert!(matches!(
             AppTarget::parse("http://localhost:4200", false),
-            Err(TargetError::InsecureScheme(_))
+            Err(TargetError::InsecureScheme)
         ));
         assert!(matches!(
             AppTarget::parse("http://app.cadenway.com", true),
-            Err(TargetError::InsecureScheme(_))
+            Err(TargetError::InsecureScheme)
         ));
         assert!(matches!(
             AppTarget::parse("http://localhost.evil.example", true),
-            Err(TargetError::InsecureScheme(_))
+            Err(TargetError::InsecureScheme)
         ));
     }
 
@@ -164,9 +169,9 @@ mod tests {
     fn refuses_other_schemes_and_extra_parts() {
         assert!(matches!(
             AppTarget::parse("file:///etc/passwd", true),
-            Err(TargetError::InsecureScheme(_))
+            Err(TargetError::InsecureScheme)
         ));
-        assert!(matches!(AppTarget::parse("app.cadenway.com", true), Err(TargetError::Invalid(_))));
+        assert!(matches!(AppTarget::parse("app.cadenway.com", true), Err(TargetError::Invalid)));
         for value in [
             "https://user@app.cadenway.com/",
             "https://user:secret@app.cadenway.com/",
@@ -174,10 +179,17 @@ mod tests {
             "https://app.cadenway.com/#top",
         ] {
             assert!(
-                matches!(AppTarget::parse(value, true), Err(TargetError::UnexpectedParts(_))),
+                matches!(AppTarget::parse(value, true), Err(TargetError::UnexpectedParts)),
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn never_reports_the_rejected_address() {
+        let error = AppTarget::parse("https://user:secret@app.cadenway.com/", true).unwrap_err();
+        let report = format!("{error} {error:?}");
+        assert!(!report.contains("secret") && !report.contains("user"), "{report}");
     }
 
     #[test]
