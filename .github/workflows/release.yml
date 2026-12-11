@@ -1,0 +1,42 @@
+name: Release
+
+# release-please keeps a release pull request open from the Conventional Commits on main. Merging it
+# tags vX.Y.Z and creates the GitHub release, with the version written into package.json,
+# src-tauri/Cargo.toml, src-tauri/Cargo.lock and both Tauri configurations. Building, signing and
+# attaching the installers, and the Deploy workflow that offers a version to installed applications
+# through cadenway-ops, arrive in later pull requests: a release offers nothing by itself.
+on:
+  push:
+    branches: [main]
+
+# Each job states the permissions it needs.
+permissions: {}
+
+jobs:
+  release-please:
+    name: Release pull request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The deploy app key is an environment secret that only main may use.
+    environment: release
+    concurrency:
+      group: release-please
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      # The release pull request is opened by the Cadenway deploy app, not GITHUB_TOKEN, so the CI
+      # of that pull request runs and the merge of a release triggers the next workflows.
+      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        id: app-token
+        with:
+          client-id: ${{ vars.CADENWAY_DEPLOY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CADENWAY_DEPLOY_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json

@@ -1,0 +1,89 @@
+name: Bug report
+description: Something in cadenway-desktop does not work as expected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for the report. **A security problem must not be reported here**: follow
+        .github/SECURITY.md instead. Never paste a token, a password or personal data.
+
+  - type: input
+    id: task
+    attributes:
+      label: Cadenway task
+      description: The task id, if one already tracks this bug.
+      placeholder: CAD-482
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you saw, including the exact error message.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: The expected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start Cadenway while offline
+        2. Reconnect to the network
+        3. ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Environment
+      options:
+        - Production
+        - Staging
+        - Local build
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: The version in the app's About window, or the commit you built.
+      placeholder: v0.1.0
+
+  - type: input
+    id: system
+    attributes:
+      label: Operating system
+      placeholder: Windows 11 24H2, macOS 15.5, Ubuntu 24.04 (AppImage)
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant output, with secrets removed.
+      render: shell
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or recording
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the existing issues and found no duplicate.
+          required: true
+        - label: This report contains no secret, token or personal data.
+          required: true
