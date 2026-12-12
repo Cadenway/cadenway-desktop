@@ -14,7 +14,7 @@ import { readFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { test } from 'node:test';
 
-import { APP_ORIGIN, loadPage, VERSION } from '../src/testing/sandbox.ts';
+import { APP_ORIGIN, loadPage, TOKEN, VERSION } from '../src/testing/sandbox.ts';
 import type { DesktopBridge } from './webapp/src/app/core/desktop/models/desktop-bridge/desktop-bridge.interface.ts';
 
 /** The provenance of the copied port. */
@@ -109,7 +109,7 @@ test('beginSignIn reaches the shell and answers what the sign-in page needs', as
   });
   const bridge = detectDesktopBridge(page.window);
   assert.deepEqual(await bridge.beginSignIn(), { codeChallenge: CHALLENGE, state: STATE });
-  assert.deepEqual(page.calls, [{ command: 'begin_sign_in', args: undefined }]);
+  assert.deepEqual(page.calls, [{ command: 'begin_sign_in', args: { token: TOKEN } }]);
 });
 
 test('beginSignIn rejects through the port when the shell refuses', async () => {
@@ -135,7 +135,10 @@ test('openExternal hands the shell the address the port allowed, and only that',
   await bridge.openExternal('mailto:support@cadenway.example?attach=/etc/passwd&subject=Hi');
   await assert.rejects(bridge.openExternal('http://cadenway.example/'));
   assert.deepEqual(page.calls, [
-    { command: 'open_external', args: { url: 'mailto:support@cadenway.example?subject=Hi' } },
+    {
+      command: 'open_external',
+      args: { url: 'mailto:support@cadenway.example?subject=Hi', token: TOKEN },
+    },
   ]);
 });
 

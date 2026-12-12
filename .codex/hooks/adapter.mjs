@@ -29,10 +29,13 @@ let current = null;
 for (const line of patch.split(/\r?\n/)) {
   const match = /^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$/.exec(line);
   if (match) {
-    current = { file: match[2], body: '', deleted: match[1] === 'Delete File' };
+    current = { file: match[2], kind: match[1], body: '', lines: [], deleted: match[1] === 'Delete File' };
     files.push(current);
-  } else if (current && line.startsWith('+') && !line.startsWith('+++')) {
-    current.body += line.slice(1) + '\n';
+  } else if (current && !line.startsWith('*** ')) {
+    current.lines.push(line);
+    if (line.startsWith('+') && !line.startsWith('+++')) current.body += line.slice(1) + '\n';
+  } else if (current && line === '*** End of File') {
+    current.lines.push(line);
   }
 }
 if (!files.length) {
@@ -49,7 +52,15 @@ if (event.hook_event_name === 'PreToolUse') {
     if (rel.startsWith('..') || path.isAbsolute(rel)) {
       process.stderr.write('Blocked: patch target is outside the repository.\n'); process.exit(2);
     }
-    const denial = guard.evaluateWrite(rel, f.body);
+    // The whole file the patch leaves, so a capability file is checked as a whole.
+    let whole = null;
+    if (f.kind === 'Add File') whole = f.body;
+    if (f.kind === 'Update File') {
+      let current = '';
+      try { current = readFileSync(absolute, 'utf8'); } catch { current = null; }
+      whole = current === null ? null : guard.applyPatchUpdate(current, f.lines);
+    }
+    const denial = guard.evaluateWrite(rel, f.body, { whole, deleted: f.deleted });
     if (denial) { process.stderr.write('Blocked: ' + denial.message + '\n'); process.exit(2); }
   }
 } else if (event.hook_event_name === 'PostToolUse') {

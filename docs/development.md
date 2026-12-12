@@ -9,7 +9,7 @@ and `rustfmt`), Node.js and pnpm (versions in `package.json`) and the
 
 ```bash
 pnpm install
-pnpm dev                                                   # staging build, cadenway-dev:// links
+pnpm dev                                                   # staging site, Cadenway Dev app, cadenway-dev:// links
 CADENWAY_APP_URL=http://app.cadenway.localhost/ pnpm dev   # debug build against the local stack
 ```
 

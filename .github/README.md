@@ -18,7 +18,7 @@ src-tauri/
 ├─ icons/        ← generated from assets/app-icon.svg
 ├─ tauri.conf.json             ← staging build: "Cadenway Staging", app.staging.cadenway.com
 ├─ tauri.production.conf.json  ← production build: "Cadenway", app.cadenway.com
-└─ tauri.dev.conf.json         ← `pnpm dev`: the cadenway-dev:// scheme
+└─ tauri.dev.conf.json         ← `pnpm dev`: its own identifier and the cadenway-dev:// scheme
 ```
 
 ## Getting started

@@ -12,6 +12,7 @@ import {
   loadPage,
   type Page,
   SCRIPT_URL,
+  TOKEN,
   VERSION,
 } from './testing/sandbox.ts';
 
@@ -103,7 +104,7 @@ test('beginSignIn asks the shell for an attempt and answers its challenge and st
   });
   const start = await bridgeOf(page).beginSignIn();
   assert.deepEqual({ ...(start as object) }, { codeChallenge: CHALLENGE, state: STATE });
-  assert.deepEqual(page.calls, [{ command: 'begin_sign_in', args: undefined }]);
+  assert.deepEqual(page.calls, [{ command: 'begin_sign_in', args: { token: TOKEN } }]);
 });
 
 test('beginSignIn rejects a refusal or a malformed answer, and never throws', async () => {
@@ -133,10 +134,10 @@ test('takeVerifier answers what the shell gives, a string or null', async () => 
   const bridge = bridgeOf(page);
   assert.equal(await bridge.takeVerifier(), VERIFIER);
   assert.equal(await bridge.takeVerifier(), null);
-  assert.deepEqual(
-    page.calls.map((call) => call.command),
-    ['take_verifier', 'take_verifier'],
-  );
+  assert.deepEqual(page.calls, [
+    { command: 'take_verifier', args: { token: TOKEN } },
+    { command: 'take_verifier', args: { token: TOKEN } },
+  ]);
 });
 
 test('takeVerifier reads a refusal or a malformed answer as null', async () => {
@@ -157,8 +158,8 @@ test('openExternal hands the address to the shell and settles with it', async ()
   assert.equal(await bridge.openExternal('https://cadenway.example/'), undefined);
   await assert.rejects(bridge.openExternal('mailto:support@cadenway.example'));
   assert.deepEqual(page.calls, [
-    { command: 'open_external', args: { url: 'https://cadenway.example/' } },
-    { command: 'open_external', args: { url: 'mailto:support@cadenway.example' } },
+    { command: 'open_external', args: { url: 'https://cadenway.example/', token: TOKEN } },
+    { command: 'open_external', args: { url: 'mailto:support@cadenway.example', token: TOKEN } },
   ]);
 });
 
@@ -181,6 +182,38 @@ test('keeps the invoke it captured when the page replaces it later', async () =>
   };
   assert.equal(await bridgeOf(page).takeVerifier(), VERIFIER);
   assert.deepEqual(replaced, []);
+});
+
+test('keeps the launch token in its closure, out of reach of the page', async () => {
+  const page = await loadPage({ respond: answering({ take_verifier: [VERIFIER] }) });
+  const bridge = bridgeOf(page);
+  const reachable = JSON.stringify(
+    Object.getOwnPropertyNames(page.window).map((name) => {
+      try {
+        return [name, String(page.window[name])];
+      } catch {
+        return [name];
+      }
+    }),
+  );
+  assert.ok(!reachable.includes(TOKEN), 'no global holds the token');
+  assert.ok(!JSON.stringify(bridge).includes(TOKEN), 'the bridge does not expose it');
+  for (const method of [bridge.beginSignIn, bridge.takeVerifier, bridge.openExternal]) {
+    assert.ok(!String(method).includes(TOKEN), 'the source of a method does not hold it');
+  }
+  // A later script that hooks the call machinery sees nothing of the bridge's calls.
+  page.run(`
+    globalThis.seen = [];
+    Reflect.apply = (...args) => seen.push(args);
+    Object.defineProperty(Function.prototype, 'call', { value: (...args) => seen.push(args) });
+  `);
+  assert.equal(await bridge.takeVerifier(), VERIFIER);
+  assert.equal(page.run('seen.length'), 0);
+});
+
+test('installs nothing without a token', async () => {
+  const page = await loadPage({ token: null });
+  assert.equal(page.window['cadenwayDesktop'], undefined);
 });
 
 test('the compiled script holds one configuration placeholder', async () => {

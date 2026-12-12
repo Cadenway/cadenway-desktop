@@ -10,7 +10,8 @@
 //! the application handles its own errors.
 //!
 //! The window goes to the application's address, or to the page of an `open` link that arrived
-//! while it showed the offline page ([`StartPage`]).
+//! while it showed the offline page ([`StartPage`]). A link that arrives while this navigation
+//! is under way is shown once the application has loaded (`deeplink::pending_after_load`).
 
 use std::time::Duration;
 
@@ -60,9 +61,9 @@ pub async fn connect(
     let requested = start.take();
     let destination = requested.clone().unwrap_or_else(|| target.url().clone());
     window.navigate(destination).map_err(|_| {
-        // The page a link asked for stays for the next attempt.
+        // The page a link asked for stays for the next attempt, unless a newer link replaced it.
         if let Some(url) = requested {
-            start.set(url);
+            start.restore(url);
         }
         ConnectError::Navigation
     })

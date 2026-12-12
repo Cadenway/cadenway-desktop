@@ -15,11 +15,12 @@ mod handoff;
 mod navigation;
 mod target;
 
-use tauri::webview::NewWindowResponse;
+use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
+use crate::bridge::BridgeToken;
 use crate::deeplink::{LinkScheme, StartPage};
 use crate::handoff::Handoff;
 use crate::navigation::Decision;
@@ -67,8 +68,11 @@ pub fn run() {
             if cfg!(debug_assertions) && configured.as_ref() != Some(&target) {
                 app.add_capability(bridge::override_capability(&target))?;
             }
+            let token = BridgeToken::generate().ok_or("the system's random generator failed")?;
             let version = &app.package_info().version;
-            let script = bridge::init_script(version.major, version.minor, version.patch, &target);
+            let version = (version.major, version.minor, version.patch);
+            let script = bridge::init_script(version, &target, &token);
+            app.manage(token);
             app.manage(target.clone());
             app.manage(scheme);
             app.manage(Handoff::default());
@@ -103,6 +107,23 @@ fn create_main_window<R: Runtime>(
                 false
             }
             Decision::Block => false,
+        })
+        // An `open` link kept while the offline page connected is shown once the application
+        // has loaded, even if it arrived after `connect` took the previous one.
+        .on_page_load(|window, payload| {
+            if payload.event() != PageLoadEvent::Finished {
+                return;
+            }
+            let (Some(start), Some(handoff)) =
+                (window.try_state::<StartPage>(), window.try_state::<Handoff>())
+            else {
+                return;
+            };
+            let pending =
+                deeplink::pending_after_load(&start, payload.url(), handoff.is_redeeming());
+            if let Some(url) = pending {
+                let _ = window.navigate(url);
+            }
         })
         .on_new_window(move |requested, _features| {
             if navigation::decide_new_window(&requested) == Decision::External {

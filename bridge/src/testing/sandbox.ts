@@ -12,6 +12,9 @@ export const APP_ORIGIN = 'https://app.staging.cadenway.com';
 /** The shell version the tests give the script. */
 export const VERSION = '1.2.3';
 
+/** The bridge token the tests give the script, as the shell draws one at each launch. */
+export const TOKEN = 'dG9rZW4tb2YtdGhpcy1sYXVuY2gtb2YtdGhlLXNoZWxs';
+
 /** The placeholder the shell replaces with the script's configuration (src-tauri/src/bridge.rs). */
 export const CONFIG_PLACEHOLDER = '__CADENWAY_DESKTOP_CONFIG__';
 
@@ -37,6 +40,8 @@ export interface PageOptions {
   readonly internals?: boolean;
   /** The shell's answers; each command resolves undefined by default. */
   readonly respond?: Respond;
+  /** The launch's bridge token, or null for a configuration without one; `TOKEN` by default. */
+  readonly token?: string | null;
 }
 
 /** A page after the script ran. */
@@ -47,12 +52,19 @@ export interface Page {
   readonly internals: { invoke: (command: string, args?: Record<string, unknown>) => unknown };
   /** Every call to `invoke`, in order. */
   readonly calls: InvokeCall[];
+  /** Runs a later script of the page, in the page's realm. */
+  readonly run: (code: string) => unknown;
 }
 
 /** The compiled script with its configuration in place, as the shell builds it. */
-export async function bridgeScript(version: string = VERSION, origin: string = APP_ORIGIN) {
+export async function bridgeScript(
+  version: string = VERSION,
+  origin: string = APP_ORIGIN,
+  token: string | null = TOKEN,
+) {
   const source = await readFile(SCRIPT_URL, 'utf8');
-  return source.replace(CONFIG_PLACEHOLDER, JSON.stringify({ version, origin }));
+  const config = token === null ? { version, origin } : { version, origin, token };
+  return source.replace(CONFIG_PLACEHOLDER, JSON.stringify(config));
 }
 
 /** Runs the script in a new page and returns that page. */
@@ -71,6 +83,12 @@ export async function loadPage(options: PageOptions = {}): Promise<Page> {
   window['self'] = window;
   window['top'] = options.framed === true ? {} : window;
   if (options.internals !== false) window['__TAURI_INTERNALS__'] = internals;
-  runInContext(await bridgeScript(), createContext(window));
-  return { window, internals, calls };
+  const script = await bridgeScript(
+    VERSION,
+    APP_ORIGIN,
+    options.token === undefined ? TOKEN : options.token,
+  );
+  const context = createContext(window);
+  runInContext(script, context);
+  return { window, internals, calls, run: (code) => runInContext(code, context) };
 }

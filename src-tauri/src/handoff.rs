@@ -10,9 +10,13 @@
 //!
 //! There is at most one attempt: a new one replaces the previous one, which is how the web
 //! application cancels a sign-in. An attempt waits [`ATTEMPT_LIFETIME`] for its callback, then
-//! [`REDEEM_WINDOW`] for the completion page. The verifier is never logged, persisted, put in a
-//! URL or handed out before the callback with the issued state was accepted, so a page that was
-//! not opened by that callback (another link, a script) never gets it.
+//! [`REDEEM_WINDOW`] for the completion page. The verifier is never logged, persisted or put in a
+//! URL, and never handed out before the callback with the issued state was accepted. After that,
+//! the bridge hands it once, and only to the main window showing the completion page of the
+//! application's origin (`bridge::take_verifier`); while it waits, the shell ignores `open` links
+//! (`deeplink`), and a completion page that fails to load cancels the attempt. Any script of the
+//! application's own origin that reaches the completion page within those 120 seconds could still
+//! take it: the shell trusts the application's origin, not each of its scripts.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -99,6 +103,12 @@ impl Attempts {
         self.current = None;
     }
 
+    /// Tells whether an accepted attempt still waits for the completion page to take its verifier.
+    fn is_redeeming(&mut self, now: Instant) -> bool {
+        self.forget_expired(now);
+        self.current.as_ref().is_some_and(|attempt| attempt.accepted.is_some())
+    }
+
     /// Accepts the callback of the current attempt once, when it carries the issued state.
     fn accept(&mut self, state: &str, now: Instant) -> bool {
         self.forget_expired(now);
@@ -158,6 +168,16 @@ impl Handoff {
         self.lock().take(Instant::now())
     }
 
+    /// Whether an accepted callback waits for the completion page to take the verifier.
+    pub fn is_redeeming(&self) -> bool {
+        self.lock().is_redeeming(Instant::now())
+    }
+
+    /// Forgets the attempt, accepted or not: the completion page could not be shown.
+    pub fn cancel(&self) {
+        self.lock().cancel();
+    }
+
     fn lock(&self) -> MutexGuard<'_, Attempts> {
         // Nothing panics while the lock is held; a poisoned lock still holds a consistent value.
         self.attempts.lock().unwrap_or_else(PoisonError::into_inner)
@@ -184,6 +204,14 @@ pub fn is_state_shaped(value: &str) -> bool {
 /// The `S256` challenge of a verifier: base64url, unpadded, of its SHA-256 (RFC 7636, 4.2).
 fn challenge_of(verifier: &str) -> String {
     base64url(Sha256::digest(verifier.as_bytes()).as_slice())
+}
+
+/// 32 bytes from the operating system's random generator in base64url: a secret of this launch,
+/// such as the bridge's token. `None` when the generator fails.
+pub fn random_secret() -> Option<String> {
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(base64url(&bytes))
 }
 
 /// Encodes bytes in base64url without padding (RFC 4648, section 5).
@@ -366,6 +394,43 @@ mod tests {
         assert!(attempts.accept(&start.state, now));
         let almost = now + REDEEM_WINDOW.saturating_sub(Duration::from_secs(1));
         assert_eq!(attempts.take(almost).as_deref(), Some(RFC_VERIFIER));
+    }
+
+    #[test]
+    fn redeems_only_between_the_callback_and_the_verifier() {
+        let now = Instant::now();
+        let mut attempts = Attempts::default();
+        assert!(!attempts.is_redeeming(now));
+        let start = started(&mut attempts, now);
+        assert!(!attempts.is_redeeming(now), "no callback yet");
+        assert!(attempts.accept(&start.state, now));
+        assert!(attempts.is_redeeming(now));
+        assert!(!attempts.is_redeeming(now + REDEEM_WINDOW), "the code expired");
+
+        let start = started(&mut attempts, now);
+        assert!(attempts.accept(&start.state, now));
+        assert!(attempts.take(now).is_some());
+        assert!(!attempts.is_redeeming(now), "the verifier was taken");
+    }
+
+    #[test]
+    fn cancels_an_accepted_attempt() {
+        let handoff = Handoff::default();
+        let start = handoff.begin().unwrap();
+        assert!(handoff.accept_callback(&start.state));
+        assert!(handoff.is_redeeming());
+        handoff.cancel();
+        assert!(!handoff.is_redeeming());
+        assert_eq!(handoff.take_verifier(), None);
+    }
+
+    #[test]
+    fn draws_distinct_secrets() {
+        let first = random_secret().unwrap();
+        let second = random_secret().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.len(), 43);
+        assert!(first.bytes().all(|byte| BASE64URL_ALPHABET.contains(&byte)));
     }
 
     #[test]

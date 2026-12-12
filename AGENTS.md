@@ -35,7 +35,7 @@ src-tauri/
 ├─ icons/        # generated from assets/app-icon.svg
 ├─ tauri.conf.json             # staging build
 ├─ tauri.production.conf.json  # production build, merged over the staging one
-└─ tauri.dev.conf.json         # `pnpm dev`: the cadenway-dev:// scheme
+└─ tauri.dev.conf.json         # `pnpm dev`: its own identifier and the cadenway-dev:// scheme
 ```
 
 ## Language
@@ -69,7 +69,9 @@ src-tauri/
   it, may call the shell's own bridge commands (the `bridge` set of `permissions/bridge.toml`,
   granted by `capabilities/remote-app*.json` with `"local": false`). No other `remote` entry, no
   other command or plugin permission for it, and no shell, file system, HTTP, process or updater
-  permission for any page. Each bridge command checks its caller's window and origin again.
+  permission for any page. Each bridge command requires the launch's bridge token, which only the
+  init script of the top frame holds, and checks its caller's window, scheme and origin again;
+  `take_verifier` answers the completion page only.
 - No `unsafe` code. No `unwrap` or `expect` outside tests and the start-up of `run`.
 - No copy of a web application screen, no second front end, no API call from the shell.
 - Navigation stays on the allowlist of `navigation.rs`; other links open in the system browser.

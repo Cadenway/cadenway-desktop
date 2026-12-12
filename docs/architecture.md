@@ -37,7 +37,7 @@ src-tauri/
 ├─ icons/        # generated from assets/app-icon.svg (`pnpm tauri icon`)
 ├─ tauri.conf.json             # staging: "Cadenway Staging", com.cadenway.desktop.staging
 ├─ tauri.production.conf.json  # production: "Cadenway", com.cadenway.desktop, merged over it
-└─ tauri.dev.conf.json         # `pnpm dev`: the cadenway-dev scheme, merged over staging
+└─ tauri.dev.conf.json         # `pnpm dev`: com.cadenway.desktop.dev, the cadenway-dev scheme
 ```
 
 Still to come, in the order of the plan: signed builds and the release artifacts, the updater and
@@ -63,17 +63,27 @@ the Deploy workflow that writes the update manifest into cadenway-ops, which ser
   system's random generator, keeps them in memory only and replaces any pending attempt (the web
   application cancels that way). A callback is accepted once, with the issued state (compared in
   constant time) within 10 minutes; the verifier is then given once, within the code's 120
-  seconds, and forgotten. It is never logged, stored or put in a URL.
+  seconds, to the main window showing the completion page (`/auth/desktop/complete`, alone or
+  under a locale such as `/fr`), and forgotten. It is never logged, stored or put in a URL. If
+  the window cannot open the completion page, the attempt is cancelled. Any script of the
+  application's origin that reaches that page within the 120 seconds could take it: the shell
+  trusts the application's origin, not each of its scripts.
 - `deeplink.rs` owns the links of the build's scheme (`plugins.deep-link`: `cadenway`,
   `cadenway-staging`, `cadenway-dev`). `auth/callback?code&state` with a well-formed code and the
   issued state opens `https://<app>/auth/desktop/complete#code=…`; `open?path=/…` brings the
-  window forward on a relative path that stays on the application's origin (kept for later while
-  the window shows the offline page). Anything else is ignored. On macOS a link is an event; on
-  Windows and Linux it starts a second process, which the single-instance plugin hands to the
-  running one (its `deep-link` feature).
+  window forward on a relative path that stays on the application's origin. While the window
+  shows the offline page, the link is kept and shown once the application has loaded, also when
+  it arrives while the offline page is connecting. While an accepted callback waits for the
+  completion page, `open` links are ignored. Anything else is ignored. The code and the state are
+  never logged nor printed by `Debug`. On macOS a link is an event; on Windows and Linux it starts
+  a second process, which the single-instance plugin hands to the running one (its `deep-link`
+  feature).
 - `bridge.rs` owns `window.cadenwayDesktop`: the compiled init script, configured with the
-  version and the application origin, and the commands `begin_sign_in`, `take_verifier` and
-  `open_external`, each refusing a caller that is not the main window on the application's origin.
+  version, the application origin and a 32-byte token drawn at each launch, and the commands
+  `begin_sign_in`, `take_verifier` and `open_external`. Each requires the token (compared in
+  constant time), which the script keeps in its closure and removes from its configuration, so a
+  frame that reaches the IPC without the script cannot call them; each refuses a caller that is not
+  the main window on the application's origin with its own scheme (not `blob:`).
 - `lib.rs` wires the plugins (single instance, deep link, window state, opener), the main window
   and its init script. It holds no decision of its own.
 - `bridge/` owns the script's source and tests; the web application owns the contract
@@ -93,8 +103,12 @@ the Deploy workflow that writes the update manifest into cadenway-ops, which ser
   script installs the bridge only in the top frame of that origin, and each command checks the
   caller's window and origin again. A Rust test ties each build's remote URL to its `appUrl`.
 - The shell makes no API call and holds no account data; the web application does.
-- Staging and production are separate builds with separate identifiers, so they install side by
-  side and share neither cookies nor preferences.
+- Staging, production and `pnpm dev` are separate applications: each has its own identifier
+  (`com.cadenway.desktop.staging`, `com.cadenway.desktop`, `com.cadenway.desktop.dev`), product
+  name, executable name (`mainBinaryName`: `cadenway-desktop-staging`, `cadenway-desktop`,
+  `cadenway-desktop-dev`) and link scheme. They install side by side and share neither cookies,
+  preferences nor links; on Linux the deep-link plugin names its handler after the executable, so
+  two AppImages never take each other's links. A Rust test checks the merged configurations.
 - A release build never reads `CADENWAY_APP_URL`.
 
 ## Cross-repository changes

@@ -34,7 +34,8 @@ side-by-side staging and production builds.
 - Register `tauri-plugin-single-instance` first. Every plugin gets the least permission set in a
   capability scoped to the window and the local page.
 - Configuration merges: `tauri build --config src-tauri/tauri.production.conf.json` overlays the
-  production identifier, product name and URL on the base file. Keep the base file the staging
+  production identifier, product name, executable name (`mainBinaryName`), scheme and URL on the
+  base file; `tauri.dev.conf.json` gives `pnpm dev` its own identifier, name and scheme. Keep the base file the staging
   build so a plain `pnpm build` never produces an application that signs in to production.
 - `version` in `tauri.conf.json` points to `../package.json`; release-please writes the version
   there and in `Cargo.toml`. Never set it by hand.

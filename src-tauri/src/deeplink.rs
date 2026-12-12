@@ -11,9 +11,15 @@
 //!   contract, step 3): the code must have the contract's shape and the state must be the one the
 //!   shell issued ([`Handoff::accept_callback`]). The window then opens the web application's
 //!   completion page with the code in the fragment, which never reaches a server, and the page
-//!   takes the verifier through the bridge. The code is never logged.
+//!   takes the verifier through the bridge, which hands it only to that page
+//!   ([`is_completion_page`]). If the window cannot open the page, the attempt is cancelled. The
+//!   code and the state are never logged, nor printed by `Debug`.
 //! - `open?path=/…` brings the window forward on a path of the application: a relative path only,
 //!   resolved against the application's origin and kept only when it stays on it; never a URL.
+//!   While an accepted callback waits for the completion page, `open` links are ignored, so a
+//!   forged link cannot move the window during that time. A link that arrives while the window
+//!   shows the offline page is kept ([`StartPage`]) and opened once the application loads, even
+//!   when the offline page is connecting at that very moment ([`route_open`], [`pending_after_load`]).
 //!
 //! Anything else, any extra parameter, a repeated one or another scheme, is ignored. Any program
 //! of the computer can send these links, so nothing in them is trusted beyond these checks.
@@ -35,7 +41,8 @@ pub const CONFIG_KEY: &str = "deep-link";
 /// Every scheme of a build starts with this name; a configuration cannot claim `https` or `file`.
 const SCHEME_PREFIX: &str = "cadenway";
 
-/// The web application's page that redeems a handoff code (cadenway-webapp, `/auth/desktop`).
+/// The web application's page that redeems a handoff code (cadenway-webapp, `auth.routes.ts`,
+/// `auth/desktop/complete`). The application may serve it under its locale (`/en/`, `/fr/`).
 const COMPLETE_PATH: &str = "/auth/desktop/complete";
 
 /// Longest path an `open` link may ask for, in bytes: far above any page of the application.
@@ -91,12 +98,26 @@ fn is_scheme_byte(byte: u8) -> bool {
 }
 
 /// A link of this build's scheme, checked.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum Link {
     /// The browser hands back a handoff code with the state it was given.
     Callback { code: String, state: String },
     /// A page of the application to show.
     Open { path: String },
+}
+
+impl fmt::Debug for Link {
+    /// Never prints the code nor the state: a debug line or a test failure must not leak them.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Callback { .. } => f
+                .debug_struct("Callback")
+                .field("code", &"<redacted>")
+                .field("state", &"<redacted>")
+                .finish(),
+            Self::Open { path } => f.debug_struct("Open").field("path", path).finish(),
+        }
+    }
 }
 
 /// Reads a link: `None` for another scheme, another form, or a value that fails its check.
@@ -165,6 +186,29 @@ pub fn complete_url(target: &AppTarget, code: &str) -> Option<Url> {
     Some(url)
 }
 
+/// Tells whether the main window shows the completion page of the application: its origin, and
+/// the completion path, alone or under a locale segment such as `/fr`. The query and the fragment
+/// do not count: the page clears the fragment before it asks for the verifier.
+pub fn is_completion_page(url: &Url, target: &AppTarget) -> bool {
+    if url.scheme() != target.url().scheme() || !target.is_same_origin(url) || has_credentials(url)
+    {
+        return false;
+    }
+    let Some(rest) = url.path().strip_suffix(COMPLETE_PATH) else { return false };
+    rest.is_empty() || rest.strip_prefix('/').is_some_and(is_locale_segment)
+}
+
+/// A locale segment of the web application's addresses: `en`, `fr`, `pt-BR`, `zh-Hant`.
+fn is_locale_segment(segment: &str) -> bool {
+    let mut parts = segment.split('-');
+    let language = parts.next().unwrap_or_default();
+    (2..=3).contains(&language.len())
+        && language.bytes().all(|byte| byte.is_ascii_lowercase())
+        && parts.all(|part| {
+            (2..=8).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+}
+
 /// The page the window opens instead of the application's address once the offline page
 /// connects: an `open` link that arrived while the window showed the offline page.
 #[derive(Default)]
@@ -183,9 +227,33 @@ impl StartPage {
         *self.lock() = Some(url);
     }
 
+    /// Puts back a page whose navigation failed, unless a newer link was kept meanwhile.
+    pub fn restore(&self, url: Url) {
+        self.lock().get_or_insert(url);
+    }
+
     fn lock(&self) -> MutexGuard<'_, Option<Url>> {
         self.url.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Where an `open` link goes: the page to show now, or `None` when it is kept for later.
+///
+/// `shows_local_page` reads whether the window shows the offline page. It is read again once the
+/// link is kept: if the window left the offline page in between, its page-load handler
+/// ([`pending_after_load`]) may already have run, so the link is taken back and shown now.
+pub fn route_open(start: &StartPage, url: Url, shows_local_page: impl Fn() -> bool) -> Option<Url> {
+    if !shows_local_page() {
+        return Some(url);
+    }
+    start.set(url);
+    if shows_local_page() { None } else { start.take() }
+}
+
+/// The kept page to show once a page of the window has loaded: only when that page is the
+/// application (the offline page connected) and no sign-in waits for its completion page.
+pub fn pending_after_load(start: &StartPage, loaded: &Url, redeeming: bool) -> Option<Url> {
+    if redeeming || is_local_page(loaded) { None } else { start.take() }
 }
 
 /// Registers the handler of new links and handles a link that started the shell.
@@ -229,24 +297,31 @@ fn complete_sign_in<R: Runtime>(app: &AppHandle<R>, target: &AppTarget, code: &s
     if !handoff.accept_callback(state) {
         return;
     }
-    if let Some(window) = app.get_webview_window(crate::MAIN_WINDOW) {
-        // A failed navigation leaves the attempt to expire: the page shows nothing to redeem.
-        let _ = window.navigate(url);
+    // A page an earlier `open` link asked for must not replace the completion page.
+    if let Some(start) = app.try_state::<StartPage>() {
+        start.take();
+    }
+    let shown = app
+        .get_webview_window(crate::MAIN_WINDOW)
+        .is_some_and(|window| window.navigate(url).is_ok());
+    if !shown {
+        // Nothing can redeem the code: the attempt ends here instead of waiting to expire.
+        handoff.cancel();
+        return;
     }
     crate::focus_main_window(app);
 }
 
 /// Shows a page of the application, or keeps it for when the offline page connects.
 fn open<R: Runtime>(app: &AppHandle<R>, target: &AppTarget, path: &str) {
+    if app.try_state::<Handoff>().is_some_and(|handoff| handoff.is_redeeming()) {
+        return;
+    }
     let Some(url) = open_url(target, path) else { return };
+    let Some(start) = app.try_state::<StartPage>() else { return };
     if let Some(window) = app.get_webview_window(crate::MAIN_WINDOW) {
-        if window.url().is_ok_and(|current| is_local_page(&current)) {
-            // The offline page probes first; it opens this page instead of the application's
-            // address once the application answers.
-            if let Some(start) = app.try_state::<StartPage>() {
-                start.set(url);
-            }
-        } else {
+        let shows_local_page = || window.url().is_ok_and(|current| is_local_page(&current));
+        if let Some(url) = route_open(&start, url, shows_local_page) {
             let _ = window.navigate(url);
         }
     }
@@ -277,6 +352,10 @@ mod tests {
 
     fn link(value: &str) -> Option<Link> {
         parse(&Url::parse(value).unwrap(), &scheme())
+    }
+
+    fn page(value: &str) -> Url {
+        Url::parse(value).unwrap()
     }
 
     fn callback() -> Link {
@@ -430,6 +509,95 @@ mod tests {
         let Some(Link::Callback { state, .. }) = link(&issued) else { panic!("{issued}") };
         assert!(handoff.accept_callback(&state));
         assert!(handoff.take_verifier().is_some());
+    }
+
+    #[test]
+    fn never_prints_the_code_or_the_state() {
+        let printed = format!("{:?}", callback());
+        assert!(!printed.contains(CODE) && !printed.contains(STATE), "{printed}");
+        assert_eq!(printed, r#"Callback { code: "<redacted>", state: "<redacted>" }"#);
+        let open = Link::Open { path: "/acme".into() };
+        assert_eq!(format!("{open:?}"), r#"Open { path: "/acme" }"#);
+    }
+
+    #[test]
+    fn recognizes_the_completion_page_with_or_without_a_locale() {
+        for value in [
+            "https://app.staging.cadenway.com/auth/desktop/complete",
+            "https://app.staging.cadenway.com/en/auth/desktop/complete",
+            "https://app.staging.cadenway.com/fr/auth/desktop/complete",
+            "https://app.staging.cadenway.com/pt-BR/auth/desktop/complete?x=1",
+            "https://app.staging.cadenway.com/fr/auth/desktop/complete#code=x",
+        ] {
+            assert!(is_completion_page(&page(value), &target()), "{value}");
+        }
+        for value in [
+            "https://app.staging.cadenway.com/",
+            "https://app.staging.cadenway.com/en/login",
+            "https://app.staging.cadenway.com/auth/desktop/complete/",
+            "https://app.staging.cadenway.com/auth/desktop/complete/x",
+            "https://app.staging.cadenway.com/auth/desktop/sign-in",
+            "https://app.staging.cadenway.com/acme/auth/desktop/complete",
+            "https://app.staging.cadenway.com/en/fr/auth/desktop/complete",
+            "https://app.staging.cadenway.com/EN/auth/desktop/complete",
+            "https://app.staging.cadenway.com//auth/desktop/complete",
+            "https://app.staging.cadenway.com/xauth/desktop/complete",
+            "https://app.cadenway.com/auth/desktop/complete",
+            "http://app.staging.cadenway.com/auth/desktop/complete",
+            "https://user:x@app.staging.cadenway.com/auth/desktop/complete",
+            "blob:https://app.staging.cadenway.com/auth/desktop/complete",
+            "tauri://localhost/auth/desktop/complete",
+        ] {
+            assert!(!is_completion_page(&page(value), &target()), "{value}");
+        }
+    }
+
+    #[test]
+    fn routes_an_open_link_now_or_for_later() {
+        let start = StartPage::default();
+        let url = open_url(&target(), "/a").unwrap();
+        assert_eq!(route_open(&start, url.clone(), || false), Some(url.clone()));
+        assert_eq!(start.take(), None, "nothing kept when the application shows");
+        assert_eq!(route_open(&start, url.clone(), || true), None);
+        assert_eq!(start.take(), Some(url), "kept while the offline page shows");
+    }
+
+    #[test]
+    fn shows_a_link_kept_while_the_window_left_the_offline_page() {
+        // The window shows the offline page when the link arrives, and the application by the
+        // time it is kept: the page-load handler may have run already, so the link is shown now.
+        let start = StartPage::default();
+        let url = open_url(&target(), "/b").unwrap();
+        let reads = std::cell::Cell::new(0);
+        let shows_local_page = || {
+            reads.set(reads.get() + 1);
+            reads.get() == 1
+        };
+        assert_eq!(route_open(&start, url.clone(), shows_local_page), Some(url));
+        assert_eq!(start.take(), None);
+    }
+
+    #[test]
+    fn shows_the_newest_link_once_the_connecting_page_loads() {
+        // The offline page connects: it takes the first link and navigates. A second link arrives
+        // before that navigation commits: it is kept, and shown once the application loads.
+        let start = StartPage::default();
+        let first = open_url(&target(), "/first").unwrap();
+        let second = open_url(&target(), "/second").unwrap();
+        assert_eq!(route_open(&start, first.clone(), || true), None);
+        assert_eq!(start.take(), Some(first.clone()), "connect takes the first link");
+        assert_eq!(route_open(&start, second.clone(), || true), None, "the second is kept");
+        let local = page("http://tauri.localhost/index.html");
+        assert_eq!(pending_after_load(&start, &local, false), None, "not on the offline page");
+        assert_eq!(pending_after_load(&start, &first, true), None, "not during a sign-in");
+        assert_eq!(pending_after_load(&start, &first, false), Some(second.clone()));
+        assert_eq!(pending_after_load(&start, &second, false), None, "shown once");
+        // A failed navigation puts its page back, unless a newer link was kept meanwhile.
+        start.restore(first.clone());
+        assert_eq!(start.take(), Some(first.clone()));
+        start.set(second.clone());
+        start.restore(first);
+        assert_eq!(start.take(), Some(second));
     }
 
     #[test]

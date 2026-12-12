@@ -9,7 +9,12 @@
 //! - the remote-app capability of the build (`capabilities/remote-app*.json`, chosen by the
 //!   build's configuration) lets exactly the build's origin call exactly the `bridge` permission
 //!   set (`permissions/bridge.toml`): these three commands, nothing generic, no plugin;
-//! - each command checks again that it is called from the main window on that origin;
+//! - each command requires the launch's [`BridgeToken`], which only the init script of the top
+//!   frame holds, in its closure: a frame that reaches the IPC without that script (the Linux webview may
+//!   give frames the IPC) cannot call them;
+//! - each command checks again that it is called from the main window on that origin, with the
+//!   origin's own scheme (not `blob:` or another wrapper of it);
+//! - `take_verifier` answers only the completion page ([`is_completion_page`]);
 //! - the commands only start or finish a sign-in ([`Handoff`]) and open an `https:` or `mailto:`
 //!   address after [`external_address`] checked it, as the web application already did.
 //!
@@ -17,12 +22,14 @@
 //! at start-up ([`override_capability`]); a release build never does.
 
 use serde::Serialize;
+use subtle::ConstantTimeEq;
 use tauri::ipc::CapabilityBuilder;
 use tauri::{AppHandle, Runtime, State, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
-use crate::handoff::{Handoff, SignInStart};
+use crate::deeplink::is_completion_page;
+use crate::handoff::{Handoff, SignInStart, random_secret};
 use crate::navigation::{external_address, has_credentials};
 use crate::target::AppTarget;
 
@@ -53,12 +60,34 @@ pub enum BridgeError {
     Failed,
 }
 
+/// A secret drawn at each launch that every bridge command requires. Only the init script holds
+/// it, in a closure the page cannot read; it is never logged, stored or printed (no `Debug`).
+pub struct BridgeToken(String);
+
+impl BridgeToken {
+    /// Draws the launch's token from the operating system's random generator.
+    pub fn generate() -> Option<Self> {
+        random_secret().map(Self)
+    }
+
+    /// Compares a presented token in constant time.
+    fn matches(&self, presented: &str) -> bool {
+        bool::from(self.0.as_bytes().ct_eq(presented.as_bytes()))
+    }
+}
+
 /// The init script of the main window: the compiled bridge with this build's version, as
-/// `major.minor.patch` as the web application expects, and its application origin.
-pub fn init_script(major: u64, minor: u64, patch: u64, target: &AppTarget) -> String {
+/// `major.minor.patch` as the web application expects, its application origin and the launch's
+/// token.
+pub fn init_script(
+    (major, minor, patch): (u64, u64, u64),
+    target: &AppTarget,
+    token: &BridgeToken,
+) -> String {
     let config = serde_json::json!({
         "version": format!("{major}.{minor}.{patch}"),
         "origin": target.origin(),
+        "token": token.0,
     });
     SCRIPT.replacen(CONFIG_PLACEHOLDER, &config.to_string(), 1)
 }
@@ -78,20 +107,30 @@ fn remote_pattern(target: &AppTarget) -> String {
     format!("{}/*", target.origin())
 }
 
-/// Tells whether a call may use the bridge: the main window, showing the application's origin.
+/// Tells whether a call may use the bridge: the main window, showing the application's origin
+/// with its own scheme (a `blob:` URL shares the origin of the page that made it).
 pub fn is_bridge_caller(label: &str, url: &Url, target: &AppTarget) -> bool {
-    label == crate::MAIN_WINDOW && target.is_same_origin(url) && !has_credentials(url)
+    label == crate::MAIN_WINDOW
+        && url.scheme() == target.url().scheme()
+        && target.is_same_origin(url)
+        && !has_credentials(url)
 }
 
+/// Checks the token, then the window and its address; answers that address.
 fn check_caller<R: Runtime>(
     window: &WebviewWindow<R>,
     target: &AppTarget,
-) -> Result<(), BridgeError> {
+    token: &BridgeToken,
+    presented: &str,
+) -> Result<Url, BridgeError> {
+    if !token.matches(presented) {
+        return Err(BridgeError::Forbidden);
+    }
     // The capability already limits the commands to this origin; this check keeps that true if a
     // later capability widens the scope by mistake.
     let url = window.url().map_err(|_| BridgeError::Forbidden)?;
     let allowed = is_bridge_caller(window.label(), &url, target);
-    if allowed { Ok(()) } else { Err(BridgeError::Forbidden) }
+    if allowed { Ok(url) } else { Err(BridgeError::Forbidden) }
 }
 
 /// `beginSignIn`: starts a sign-in through the browser, replacing any pending one, and answers
@@ -100,21 +139,29 @@ fn check_caller<R: Runtime>(
 pub fn begin_sign_in(
     window: WebviewWindow,
     target: State<'_, AppTarget>,
+    bridge_token: State<'_, BridgeToken>,
     handoff: State<'_, Handoff>,
+    token: String,
 ) -> Result<SignInStart, BridgeError> {
-    check_caller(&window, &target)?;
+    check_caller(&window, &target, &bridge_token, &token)?;
     handoff.begin().map_err(|_| BridgeError::Unavailable)
 }
 
-/// `takeVerifier`: the verifier of the sign-in whose callback the shell accepted, once; `None`
-/// before that callback, after it was taken, or once the attempt expired.
+/// `takeVerifier`: the verifier of the sign-in whose callback the shell accepted, once, and only
+/// to the completion page; `None` before that callback, after it was taken, or once the attempt
+/// expired. Another page of the application is refused and leaves the attempt as it is.
 #[tauri::command]
 pub fn take_verifier(
     window: WebviewWindow,
     target: State<'_, AppTarget>,
+    bridge_token: State<'_, BridgeToken>,
     handoff: State<'_, Handoff>,
+    token: String,
 ) -> Result<Option<String>, BridgeError> {
-    check_caller(&window, &target)?;
+    let url = check_caller(&window, &target, &bridge_token, &token)?;
+    if !is_completion_page(&url, &target) {
+        return Err(BridgeError::Forbidden);
+    }
     Ok(handoff.take_verifier())
 }
 
@@ -125,9 +172,11 @@ pub fn open_external(
     app: AppHandle,
     window: WebviewWindow,
     target: State<'_, AppTarget>,
+    bridge_token: State<'_, BridgeToken>,
     url: String,
+    token: String,
 ) -> Result<(), BridgeError> {
-    check_caller(&window, &target)?;
+    check_caller(&window, &target, &bridge_token, &token)?;
     let address = external_address(&url).ok_or(BridgeError::Refused)?;
     app.opener().open_url(address, None::<&str>).map_err(|_| BridgeError::Failed)
 }
@@ -181,8 +230,22 @@ mod tests {
     }
 
     #[test]
+    fn requires_the_launch_token() {
+        let token = BridgeToken::generate().unwrap();
+        let presented = token.0.clone();
+        assert!(token.matches(&presented));
+        for other in [String::new(), presented[1..].to_owned(), format!("{presented}x")] {
+            assert!(!token.matches(&other), "{other}");
+        }
+        let another = BridgeToken::generate().unwrap();
+        assert!(!token.matches(&another.0), "each launch draws its own token");
+    }
+
+    #[test]
     fn configures_the_script_with_the_version_and_the_origin() {
-        let script = init_script(1, 2, 3, &target());
+        let token = BridgeToken("dG9rZW4".into());
+        let script = init_script((1, 2, 3), &target(), &token);
+        assert!(script.contains(r#""token":"dG9rZW4""#), "{script}");
         assert!(!script.contains(CONFIG_PLACEHOLDER));
         // Key order depends on serde_json's features; each pair is checked on its own.
         assert!(script.contains(r#""version":"1.2.3""#), "{script}");
@@ -193,6 +256,7 @@ mod tests {
     #[test]
     fn the_script_checks_its_origin_and_calls_only_the_bridge_commands() {
         assert!(SCRIPT.contains("location.origin !== config.origin"));
+        assert!(SCRIPT.contains("delete config.token"));
         for command in ["'begin_sign_in'", "'take_verifier'", "'open_external'"] {
             assert!(SCRIPT.contains(command), "{command}");
         }
@@ -213,11 +277,16 @@ mod tests {
             "https://evil.app.staging.cadenway.com/",
             "https://user:secret@app.staging.cadenway.com/",
             "about:blank",
+            "blob:https://app.staging.cadenway.com/0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0",
         ] {
             assert!(!is_bridge_caller("main", &url(value), &target()), "{value}");
         }
         let app = url("https://app.staging.cadenway.com/");
         assert!(!is_bridge_caller("other", &app, &target()));
+        // Why the scheme counts: a blob URL carries the origin of the page that created it.
+        let blob =
+            url("blob:https://app.staging.cadenway.com/0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0");
+        assert!(target().is_same_origin(&blob));
     }
 
     #[test]
@@ -269,6 +338,40 @@ mod tests {
             let schemes = config.pointer("/plugins/deep-link/desktop/schemes");
             assert_eq!(schemes, Some(&json!([scheme])), "{build}");
         }
+    }
+
+    #[test]
+    fn each_build_installs_as_its_own_application() {
+        // Builds installed side by side keep their own data, their own links and, on Linux, their
+        // own link handler, which the deep-link plugin names after the executable.
+        let expected = [
+            (
+                "staging",
+                "com.cadenway.desktop.staging",
+                "cadenway-desktop-staging",
+                "Cadenway Staging",
+            ),
+            ("production", "com.cadenway.desktop", "cadenway-desktop", "Cadenway"),
+            ("dev", "com.cadenway.desktop.dev", "cadenway-desktop-dev", "Cadenway Dev"),
+        ];
+        let builds = builds();
+        for ((build, config), (name, identifier, binary, product)) in builds.iter().zip(expected) {
+            assert_eq!(*build, name);
+            assert_eq!(config["identifier"], json!(identifier), "{build}");
+            assert_eq!(config["mainBinaryName"], json!(binary), "{build}");
+            assert_eq!(config["productName"], json!(product), "{build}");
+        }
+        for field in ["/identifier", "/mainBinaryName", "/productName", "/plugins/deep-link"] {
+            let values: Vec<&Value> =
+                builds.iter().map(|(_, config)| config.pointer(field).unwrap()).collect();
+            for (index, value) in values.iter().enumerate() {
+                assert!(!values[index + 1..].contains(value), "{field} is shared: {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn merges_like_json_merge_patch() {
         let mut list = json!({ "a": [1, 2], "b": { "c": 1, "d": 2 } });
         merge(&mut list, &json!({ "a": [3], "b": { "d": null } }));
         assert_eq!(list, json!({ "a": [3], "b": { "c": 1 } }));
