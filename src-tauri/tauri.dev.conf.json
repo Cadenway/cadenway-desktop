@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Cadenway Dev",
+  "mainBinaryName": "cadenway-desktop-dev",
+  "identifier": "com.cadenway.desktop.dev",
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["cadenway-dev"]
+      }
+    }
+  }
+}

@@ -1,0 +1,8 @@
+# What the web application's page may call: the three commands behind window.cadenwayDesktop, and
+# nothing else. Only capabilities/remote-app*.json grant this set, to the build's application
+# origin; src-tauri/src/bridge.rs checks the calling window and origin again.
+
+[[set]]
+identifier = "bridge"
+description = "The commands of the window.cadenwayDesktop bridge: start a sign-in through the browser, take its verifier once, open an https or mailto address outside."
+permissions = ["allow-begin-sign-in", "allow-take-verifier", "allow-open-external"]

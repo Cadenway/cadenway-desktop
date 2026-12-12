@@ -4,17 +4,21 @@ cadenway-desktop is the Cadenway application for macOS, Windows and Linux: a Tau
 the web application. The window shows `app.<domain>` itself, never a copy of it, so the session
 cookie, the cross-site rules and every screen stay those of the web application. The shell adds what
 a browser tab cannot: its own window and icon, a single instance, the window's size and position
-kept between launches, links to other sites opened in the system browser, and an offline page that
-tries again on its own.
+kept between launches, links to other sites opened in the system browser, an offline page that
+tries again on its own, the sign-in through the system browser and `cadenway://` links.
 
 ```text
+bridge/          ← window.cadenwayDesktop, and its test against the web application's contract
 fallback/        ← the offline page the window opens on, and its English and French catalogs
 src-tauri/
-├─ src/          ← the shell: target address, navigation allowlist, the `connect` command
-├─ capabilities/ ← what the bundled page may call (only `connect`)
+├─ src/          ← the shell: target address, navigation allowlist, the `connect` command,
+│                  the bridge commands, the sign-in handoff, deep links
+├─ capabilities/ ← what each page may call: `connect` for the offline page, the bridge for the app
+├─ permissions/  ← the bridge's permission set
 ├─ icons/        ← generated from assets/app-icon.svg
 ├─ tauri.conf.json             ← staging build: "Cadenway Staging", app.staging.cadenway.com
-└─ tauri.production.conf.json  ← production build: "Cadenway", app.cadenway.com
+├─ tauri.production.conf.json  ← production build: "Cadenway", app.cadenway.com
+└─ tauri.dev.conf.json         ← `pnpm dev`: its own identifier and the cadenway-dev:// scheme
 ```
 
 ## Getting started
@@ -36,9 +40,11 @@ Linux, Windows and macOS.
 
 ```bash
 pnpm format:check
-pnpm lint            # cargo clippy, warnings refused
+pnpm lint            # the bridge's type check, then cargo clippy, warnings refused
 pnpm test            # cargo test
 pnpm test:fallback   # the offline page
+pnpm test:bridge     # window.cadenwayDesktop
+pnpm test:contract   # window.cadenwayDesktop against the web application's contract
 pnpm tauri build --debug --no-bundle
 ```
 

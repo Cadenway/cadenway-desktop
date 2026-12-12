@@ -1,0 +1,12 @@
+{
+  "description": "The web application's DesktopBridge port, copied byte for byte from the pinned commit. pnpm test:contract checks each file against its Git blob id, then runs the bridge against this code.",
+  "repository": "Cadenway/cadenway-webapp",
+  "commit": "1a483bba8126bcbf390be8e52e21d8ff24c91619",
+  "files": {
+    "src/app/core/desktop/constants/desktop-capabilities/desktop-capabilities.constants.ts": "c93d9b98adee0e83b04123133f937fd6b70d376d",
+    "src/app/core/desktop/models/desktop-bridge/desktop-bridge.interface.ts": "db6af2e561df8b4b107a723210fc87f78824eafe",
+    "src/app/core/desktop/models/desktop-bridge/desktop-capability.type.ts": "e9a76045e29aa1e998788d6ca0c2171a8e0a08f1",
+    "src/app/core/desktop/utils/desktop-bridge/desktop-bridge.util.ts": "c02b42f147c40b8f3918fbd4df504d4a1c844d2e",
+    "src/app/core/desktop/utils/external-url/external-url.util.ts": "cf4ebc09d37d20b0493fbfd3a5f8c8a9c35c6eee"
+  }
+}

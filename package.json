@@ -4,6 +4,7 @@
   "private": true,
   "description": "The Cadenway desktop application, a Tauri 2 shell around the web application.",
   "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
   "packageManager": "pnpm@12.18.0",
   "engines": {
     "node": "^24.15.0"
@@ -11,20 +12,26 @@
   "scripts": {
     "prepare": "git config core.hooksPath .githooks",
     "tauri": "tauri",
-    "dev": "tauri dev",
+    "dev": "tauri dev --config src-tauri/tauri.dev.conf.json",
     "build": "tauri build",
     "build:production": "tauri build --config src-tauri/tauri.production.conf.json",
+    "build:bridge": "tsc -p bridge/tsconfig.build.json",
     "format": "prettier --write . && cargo fmt --manifest-path src-tauri/Cargo.toml",
     "format:check": "prettier --check . && cargo fmt --manifest-path src-tauri/Cargo.toml --check",
-    "lint": "cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings",
-    "test": "cargo test --manifest-path src-tauri/Cargo.toml --locked",
+    "lint": "pnpm lint:bridge && pnpm build:bridge && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings",
+    "lint:bridge": "tsc -p bridge/tsconfig.json",
+    "test": "pnpm build:bridge && cargo test --manifest-path src-tauri/Cargo.toml --locked",
     "test:fallback": "node --test fallback/tests/*.test.mjs",
-    "quality": "pnpm format:check && pnpm lint && pnpm test && pnpm test:fallback"
+    "test:bridge": "pnpm build:bridge && node --test bridge/src/*.spec.ts",
+    "test:contract": "pnpm build:bridge && node --test bridge/contract/*.spec.ts",
+    "quality": "pnpm format:check && pnpm lint && pnpm test && pnpm test:fallback && pnpm test:bridge && pnpm test:contract"
   },
   "devDependencies": {
     "@commitlint/cli": "^21.3.0",
     "@commitlint/config-conventional": "^21.3.0",
     "@tauri-apps/cli": "2.13.0",
-    "prettier": "^3.10.2"
+    "@types/node": "^24.19.5",
+    "prettier": "^3.10.2",
+    "typescript": "^7.0.2"
   }
 }

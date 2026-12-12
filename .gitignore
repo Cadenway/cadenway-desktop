@@ -24,6 +24,9 @@ node_modules/
 src-tauri/target/
 src-tauri/gen/
 
+# The bridge's init script, compiled by `pnpm build:bridge` before every cargo and Tauri command.
+bridge/dist/
+
 # Package-manager logs.
 npm-debug.log*
 pnpm-debug.log*

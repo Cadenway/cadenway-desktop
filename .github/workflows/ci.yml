@@ -41,6 +41,11 @@ jobs:
           workspaces: src-tauri
       - run: pnpm format:check
       - run: pnpm test:fallback
+      # The init script that defines window.cadenwayDesktop, then the same script against the
+      # web application's DesktopBridge port at the commit bridge/contract/webapp/source.json pins.
+      - run: pnpm test:bridge
+      - run: pnpm test:contract
+      # Type-checks the bridge, compiles it for the shell to embed, then runs clippy.
       - run: pnpm lint
       - run: pnpm test
       # Known advisories, banned crates and registries other than crates.io (deny.toml).

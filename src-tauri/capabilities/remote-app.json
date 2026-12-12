@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "remote-app",
+  "description": "The staging build's web application, on its own origin only, may call the window.cadenwayDesktop bridge commands and nothing else. The production build lists remote-app-production instead (tauri.production.conf.json).",
+  "local": false,
+  "windows": ["main"],
+  "remote": {
+    "urls": ["https://app.staging.cadenway.com/*"]
+  },
+  "permissions": ["bridge"]
+}

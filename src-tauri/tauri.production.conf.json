@@ -1,10 +1,21 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Cadenway",
+  "mainBinaryName": "cadenway-desktop",
   "identifier": "com.cadenway.desktop",
+  "app": {
+    "security": {
+      "capabilities": ["offline-page", "remote-app-production"]
+    }
+  },
   "plugins": {
     "cadenway": {
       "appUrl": "https://app.cadenway.com/"
+    },
+    "deep-link": {
+      "desktop": {
+        "schemes": ["cadenway"]
+      }
     }
   }
 }
