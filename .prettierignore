@@ -2,6 +2,9 @@
 src-tauri/target/
 src-tauri/gen/
 src-tauri/icons/
+bridge/dist/
+# The web application's port, copied byte for byte; pnpm test:contract checks its Git blob ids.
+bridge/contract/webapp/src/
 pnpm-lock.yaml
 CHANGELOG.md
 

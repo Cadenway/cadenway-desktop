@@ -58,7 +58,7 @@ check that writes files. No agent delegates further.
 | File | Subject | Loads for |
 | --- | --- | --- |
 | `rust.md` | Shell code | `src-tauri/**` |
-| `capabilities.md` | Capabilities and the IPC bridge | `src-tauri/capabilities/**`, `src-tauri/tauri*.conf.json`, `src-tauri/src/lib.rs` |
+| `capabilities.md` | Capabilities and the IPC bridge | `src-tauri/capabilities/**`, `src-tauri/permissions/**`, `src-tauri/tauri*.conf.json`, `src-tauri/src/lib.rs`, `src-tauri/src/bridge.rs`, `bridge/**` |
 | `fallback.md` | Offline page | `fallback/**` |
 | `testing.md` | Tests | `src-tauri/src/**`, `fallback/tests/**` |
 | `comments.md` | Comments and docblocks | `src-tauri/**/*.rs`, `fallback/**/*.js`, `fallback/**/*.mjs` |
@@ -79,6 +79,6 @@ check that writes files. No agent delegates further.
 
 | Hook | When | What it refuses or does |
 | --- | --- | --- |
-| `guard.mjs` | before `Write`, `Edit` or `MultiEdit` | Sibling checkouts, generated trees (`node_modules/`, `src-tauri/target/`, `src-tauri/gen/`, `src-tauri/icons/`), lockfiles (`Cargo.lock` included), `.git/`, secrets and tokens, shell, file system, HTTP, process or updater permissions and `remote` entries in capabilities, `unsafe` in the shell, unpinned third-party actions and `pull_request_target` in workflows. |
+| `guard.mjs` | before `Write`, `Edit` or `MultiEdit` | Sibling checkouts, generated trees (`node_modules/`, `src-tauri/target/`, `src-tauri/gen/`, `src-tauri/icons/`), lockfiles (`Cargo.lock` included), `.git/`, secrets and tokens, shell, file system, HTTP, process or updater permissions in capabilities, `remote` entries outside `remote-app*.json` and any grant there but the `bridge` set, `unsafe` in the shell, unpinned third-party actions and `pull_request_target` in workflows. |
 | `guard-git.mjs` | before `Bash` or `PowerShell` | Pushes to `main`, tag pushes, force-pushes, rewrites of pushed commits, hook bypasses, destructive resets, registry publishing (`cargo publish`, `yank` and `owner` included), branch names outside `<type>/<kebab>`. |
 | `format.mjs` | after a successful `Write`, `Edit` or `MultiEdit` | Formats supported files with the repository's Prettier, and Rust files with `rustfmt`; a no-op until the formatter is installed. |

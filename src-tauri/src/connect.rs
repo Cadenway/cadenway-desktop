@@ -8,6 +8,9 @@
 //! another origin (a sign-in provider, a maintenance page) ends the probe with its 3xx answer, so
 //! the state of another site never keeps a healthy application on the offline page. Once loaded,
 //! the application handles its own errors.
+//!
+//! The window goes to the application's address, or to the page of an `open` link that arrived
+//! while it showed the offline page ([`StartPage`]).
 
 use std::time::Duration;
 
@@ -16,6 +19,7 @@ use serde::Serialize;
 use tauri::{State, WebviewWindow};
 use url::Url;
 
+use crate::deeplink::StartPage;
 use crate::navigation::is_local_page;
 use crate::target::AppTarget;
 
@@ -44,6 +48,7 @@ pub enum ConnectError {
 pub async fn connect(
     window: WebviewWindow,
     target: State<'_, AppTarget>,
+    start: State<'_, StartPage>,
 ) -> Result<(), ConnectError> {
     // The capability already limits the command to the bundled page; this check keeps that true
     // if a later capability widens the scope by mistake.
@@ -52,7 +57,15 @@ pub async fn connect(
     }
     let status = probe(target.url()).await?;
     classify(status)?;
-    window.navigate(target.url().clone()).map_err(|_| ConnectError::Navigation)
+    let requested = start.take();
+    let destination = requested.clone().unwrap_or_else(|| target.url().clone());
+    window.navigate(destination).map_err(|_| {
+        // The page a link asked for stays for the next attempt.
+        if let Some(url) = requested {
+            start.set(url);
+        }
+        ConnectError::Navigation
+    })
 }
 
 async fn probe(address: &Url) -> Result<u16, ConnectError> {

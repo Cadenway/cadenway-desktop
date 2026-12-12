@@ -26,8 +26,10 @@ Desktop shell security findings.
 
 ## What to check
 
-1. No capability reaches remote content; no command trusts the page origin alone; no `shell`,
-   `fs`, `http`, `process` or `updater` permission is granted to a page.
+1. Remote content reaches only the `bridge` permission set, through the build's
+   `remote-app*.json` for exactly its application origin, with `"local": false`; no command trusts
+   the page origin alone (each bridge command checks its caller); no `shell`, `fs`, `http`,
+   `process` or `updater` permission is granted to a page.
 2. Navigation keeps only the application origin and the bundled page in the window; every other
    link opens in the system browser or is blocked. Lookalike hosts, user info, other ports and
    schemes, and redirects are refused.

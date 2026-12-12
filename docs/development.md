@@ -9,15 +9,21 @@ and `rustfmt`), Node.js and pnpm (versions in `package.json`) and the
 
 ```bash
 pnpm install
-pnpm dev                                                   # staging build
+pnpm dev                                                   # staging build, cadenway-dev:// links
 CADENWAY_APP_URL=http://app.cadenway.localhost/ pnpm dev   # debug build against the local stack
 ```
+
+`pnpm dev` registers the `cadenway-dev` scheme for the debug build on Windows and Linux, so a link
+such as `cadenway-dev://open?path=/` reaches it. Every cargo and Tauri command needs the compiled
+bridge script: `pnpm lint`, `pnpm test` and the Tauri commands run `pnpm build:bridge` first; a
+plain `cargo` command without it stops with that instruction.
 
 ## Minimum checks by change
 
 | Changed                         | Minimum check                                                                                             |
 | ------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | Rust in `src-tauri/src/`        | `pnpm lint`, `pnpm test`                                                                                  |
+| Bridge (`bridge/`)              | `pnpm lint:bridge`, `pnpm test:bridge`, `pnpm test:contract`, `pnpm test`                                 |
 | Capabilities or configuration   | `pnpm test`, `pnpm tauri build --debug --no-bundle`, with the production config too                       |
 | Offline page (`fallback/`)      | `pnpm test:fallback`, then open it with `pnpm dev` while offline                                          |
 | Dependencies (Cargo)            | `pnpm lint`, `pnpm test`, `cargo deny --manifest-path src-tauri/Cargo.toml check advisories bans sources` |
@@ -27,19 +33,30 @@ CADENWAY_APP_URL=http://app.cadenway.localhost/ pnpm dev   # debug build against
 ## Full local quality gate
 
 Run the commands below from this repository, in order, and stop at the first failure.
-`pnpm quality` runs the first four.
+`pnpm quality` runs the first six.
 
 ```bash
 pnpm format:check
-pnpm lint
-pnpm test
+pnpm lint            # the bridge's type check and build, then clippy
+pnpm test            # the bridge's build, then cargo test
 pnpm test:fallback
+pnpm test:bridge     # the init script in a sandboxed page
+pnpm test:contract   # the init script against the web application's DesktopBridge port
 pnpm tauri build --debug --no-bundle
 pnpm tauri build --debug --no-bundle --config src-tauri/tauri.production.conf.json
 ```
 
 For a focused run, pass a test name filter to Cargo (`pnpm test -- navigation`) or a file to Node
-(`node --test fallback/tests/catalog.test.mjs`). Report every command with its result, and say
+(`node --test fallback/tests/catalog.test.mjs`, `node --test bridge/src/cadenway-desktop.spec.ts`
+after `pnpm build:bridge`).
+
+`pnpm test:contract` runs against the web application's port as copied in
+`bridge/contract/webapp/`, at the commit `source.json` pins, and checks each copy against its Git
+blob id. To follow a newer web application, copy each listed file at the new commit
+(`gh api "repos/Cadenway/cadenway-webapp/contents/<path>?ref=<commit>" -H "Accept: application/vnd.github.raw"`),
+record the commit and the blob ids (`git hash-object <file>`) in `source.json`, and run the test.
+`bridge/contract/external-urls.json` holds the addresses both the web application's
+`externalUrlOf` and the shell's `external_address` must treat alike; the Rust tests read it too. Report every command with its result, and say
 which checks did not run and why. CI also builds both configurations on Linux, Windows and macOS,
 runs `cargo deny` and compares the `.claude` and `.codex` copies of rules and skills.
 

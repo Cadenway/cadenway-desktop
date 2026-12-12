@@ -103,6 +103,12 @@ impl AppTarget {
     pub fn is_same_origin(&self, other: &Url) -> bool {
         self.url.origin() == other.origin()
     }
+
+    /// The application's origin as a page reads it in `location.origin`: scheme, host and a
+    /// non-default port, without a trailing slash.
+    pub fn origin(&self) -> String {
+        self.url.origin().ascii_serialization()
+    }
 }
 
 /// Loopback hosts the local stack and `ng serve` use: `localhost`, `*.localhost` and loopback IPs.
@@ -203,5 +209,15 @@ mod tests {
         assert!(!target.is_same_origin(&port));
         assert!(!target.is_same_origin(&scheme));
         assert!(!target.is_same_origin(&sub));
+    }
+
+    #[test]
+    fn serializes_the_origin_as_location_origin() {
+        let target = AppTarget::parse("https://app.cadenway.com/", false).unwrap();
+        assert_eq!(target.origin(), "https://app.cadenway.com");
+        let local = AppTarget::parse("http://localhost:4200/", true).unwrap();
+        assert_eq!(local.origin(), "http://localhost:4200");
+        let default_port = AppTarget::parse("https://app.cadenway.com:443/", false).unwrap();
+        assert_eq!(default_port.origin(), "https://app.cadenway.com");
     }
 }

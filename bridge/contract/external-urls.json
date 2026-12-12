@@ -1,0 +1,53 @@
+[
+  {
+    "url": "https://cadenway.example/en/legal/terms",
+    "expected": "https://cadenway.example/en/legal/terms"
+  },
+  { "url": "https://cadenway.example", "expected": "https://cadenway.example/" },
+  { "url": "https://cadenway.example:443/a", "expected": "https://cadenway.example/a" },
+  { "url": "HTTPS://Cadenway.Example/a b", "expected": "https://cadenway.example/a%20b" },
+  { "url": " https://cadenway.example/ ", "expected": "https://cadenway.example/" },
+  { "url": "https://cadenway.example/p?q=1#top", "expected": "https://cadenway.example/p?q=1#top" },
+  { "url": "mailto:support@cadenway.example", "expected": "mailto:support@cadenway.example" },
+  { "url": "mailto:Support@Cadenway.Example", "expected": "mailto:Support@Cadenway.Example" },
+  { "url": "mailto:support@cadenway.example?", "expected": "mailto:support@cadenway.example" },
+  { "url": "mailto:support@cadenway.example#x", "expected": "mailto:support@cadenway.example" },
+  {
+    "url": "mailto:support@cadenway.example?Subject=Hello%20there&attach=C:%5Csecret.txt&CC=a@b.example&body=Hi&x-evil=1",
+    "expected": "mailto:support@cadenway.example?Subject=Hello%20there&CC=a@b.example&body=Hi"
+  },
+  {
+    "url": "mailto:support@cadenway.example?ATTACH=/etc/passwd",
+    "expected": "mailto:support@cadenway.example"
+  },
+  {
+    "url": "mailto:?to=a@b.example&bcc=c@d.example",
+    "expected": "mailto:?to=a@b.example&bcc=c@d.example"
+  },
+  {
+    "url": "mailto:a@b.example?%74o=c@d.example",
+    "expected": "mailto:a@b.example?%74o=c@d.example"
+  },
+  {
+    "url": "mailto:a@b.example?%zz=1&to=c@d.example",
+    "expected": "mailto:a@b.example?to=c@d.example"
+  },
+  {
+    "url": "mailto:a@b.example?%C3=1&cc=c@d.example",
+    "expected": "mailto:a@b.example?cc=c@d.example"
+  },
+  { "url": "http://cadenway.example/", "expected": null },
+  { "url": "javascript:alert(1)", "expected": null },
+  { "url": "data:text/html,<p>hi</p>", "expected": null },
+  { "url": "file:///C:/Windows/notepad.exe", "expected": null },
+  { "url": "cadenway://auth/callback?code=x&state=y", "expected": null },
+  { "url": "cadenway-staging://open?path=/", "expected": null },
+  { "url": "tel:+33100000000", "expected": null },
+  { "url": "/en/login", "expected": null },
+  { "url": "//evil.example/", "expected": null },
+  { "url": "https:", "expected": null },
+  { "url": "https://user:secret@cadenway.example/", "expected": null },
+  { "url": "https://user@cadenway.example/", "expected": null },
+  { "url": "https://:secret@cadenway.example/", "expected": null },
+  { "url": "", "expected": null }
+]

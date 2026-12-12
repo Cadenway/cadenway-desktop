@@ -4,7 +4,9 @@
   "version": "../package.json",
   "identifier": "com.cadenway.desktop.staging",
   "build": {
-    "frontendDist": "../fallback"
+    "frontendDist": "../fallback",
+    "beforeDevCommand": { "script": "pnpm build:bridge", "wait": true },
+    "beforeBuildCommand": "pnpm build:bridge"
   },
   "app": {
     "withGlobalTauri": false,
@@ -21,7 +23,8 @@
         "form-action": "'none'",
         "frame-ancestors": "'none'"
       },
-      "freezePrototype": true
+      "freezePrototype": true,
+      "capabilities": ["offline-page", "remote-app"]
     }
   },
   "bundle": {
@@ -41,6 +44,11 @@
   "plugins": {
     "cadenway": {
       "appUrl": "https://app.staging.cadenway.com/"
+    },
+    "deep-link": {
+      "desktop": {
+        "schemes": ["cadenway-staging"]
+      }
     }
   }
 }

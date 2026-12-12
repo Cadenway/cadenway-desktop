@@ -14,7 +14,9 @@
  *  5. Secrets: `.env*` files other than `.env.example`, token-shaped text, private keys, an
  *     `_authToken` other than the `${NODE_AUTH_TOKEN}` placeholder.
  *  6. Repository-specific rules (see REPO_RULES): capabilities that grant a shell, file system or
- *     HTTP plugin, remote pages reaching the IPC bridge, unsafe Rust, and the workflow rules.
+ *     HTTP plugin, remote pages reaching the IPC beyond the bridge (only `remote-app*.json` may
+ *     name remote URLs, granting the `bridge` set alone and not to local pages), unsafe Rust, and
+ *     the workflow rules.
  *
  * Deliberately conservative: ordinary sources, specs, docs and configuration stay writable. The hook
  * only acts inside a cadenway-desktop checkout (marker: `.claude/.claude-plugin/plugin.json` named
@@ -42,10 +44,15 @@ const TOKEN_PATTERNS = [
   new RegExp(['AGE-SECRET-KEY-', '1[0-9A-Z]{20,}'].join('')),
 ];
 
+/** The capability files of the bridge, one per build: the only ones that may name remote URLs. */
+const REMOTE_CAPABILITY = /^src-tauri\/capabilities\/remote-app(?:-[a-z0-9-]+)?\.json$/;
+
 /** Repository-specific rules: [test(rel, body) => boolean, message]. */
 const REPO_RULES = [
   [(rel, body) => /^src-tauri\/capabilities\/.+\.json$/.test(rel) && /"(?:shell|fs|http|process|updater):/.test(body), 'the shell grants no shell, file system, HTTP, process or updater permission to a page (rules/capabilities.md).'],
-  [(rel, body) => /^src-tauri\/capabilities\/.+\.json$/.test(rel) && /"remote"\s*:/.test(body), 'the web application never reaches the IPC bridge: no capability declares remote URLs (rules/capabilities.md).'],
+  [(rel, body) => /^src-tauri\/capabilities\/.+\.json$/.test(rel) && !REMOTE_CAPABILITY.test(rel) && /"remote"\s*:/.test(body), 'remote content reaches only the bridge: no capability but remote-app*.json declares remote URLs (rules/capabilities.md).'],
+  [(rel, body) => REMOTE_CAPABILITY.test(rel) && /"permissions"\s*:/.test(body) && !/"permissions"\s*:\s*\[\s*"bridge"\s*\]/.test(body), 'a remote-app capability grants the `bridge` permission set and nothing else (rules/capabilities.md).'],
+  [(rel, body) => REMOTE_CAPABILITY.test(rel) && /"local"\s*:\s*true/.test(body), 'a remote-app capability is for the application origin only: keep "local": false (rules/capabilities.md).'],
   [(rel, body) => /^src-tauri\/src\/.+\.rs$/.test(rel) && /\bunsafe\s*(?:\{|fn\b|impl\b)|#!?\[allow\(unsafe_code\)\]/.test(body), 'the shell forbids unsafe code (lints.rust.unsafe_code = "forbid").'],
   [(rel, body) => /^\.github\/workflows\/.+\.ya?ml$/.test(rel) && /uses:\s*(?!\.\/|docker:\/\/)[^@\s]+@(?![0-9a-f]{40}\b)/.test(body), 'pin third-party actions to a full commit SHA, with the version in a comment.'],
   [(rel, body) => /^\.github\/workflows\/.+\.ya?ml$/.test(rel) && /pull_request_target/.test(body), 'pull_request_target runs with secrets on untrusted code; use pull_request, or ask the user.'],

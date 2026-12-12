@@ -18,15 +18,19 @@ side-by-side staging and production builds.
 | Application URL per build, debug override | `src-tauri/src/target.rs` |
 | Which navigation stays, opens outside or is blocked | `src-tauri/src/navigation.rs` |
 | Probe and `connect` command of the offline page | `src-tauri/src/connect.rs` |
-| What a page may call | `src-tauri/capabilities/*.json` |
+| PKCE attempt of the sign-in | `src-tauri/src/handoff.rs` |
+| Links of the build's scheme | `src-tauri/src/deeplink.rs` |
+| `window.cadenwayDesktop`: init script, commands | `bridge/src/`, `src-tauri/src/bridge.rs` |
+| What a page may call | `src-tauri/capabilities/*.json`, `src-tauri/permissions/bridge.toml` |
 | Staging build, production overrides | `src-tauri/tauri.conf.json`, `src-tauri/tauri.production.conf.json` |
 | Offline page | `fallback/` |
 
 ## Practices
 
-- The web application is remote content. It gets no capability; the IPC bridge serves the bundled
-  page only. Prefer a Rust-side behavior (navigation handler, menu, deep link) to a command the
-  remote page would call.
+- The web application is remote content. It gets no capability but the `bridge` permission set
+  (`window.cadenwayDesktop`, `capabilities/remote-app*.json`), for its own origin only. Prefer a
+  Rust-side behavior (navigation handler, menu, deep link) to a new bridge command; a new one
+  follows the web application's `DesktopBridge` contract and checks its caller's origin.
 - Register `tauri-plugin-single-instance` first. Every plugin gets the least permission set in a
   capability scoped to the window and the local page.
 - Configuration merges: `tauri build --config src-tauri/tauri.production.conf.json` overlays the
