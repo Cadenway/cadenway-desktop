@@ -22,9 +22,11 @@ import {
   digests,
   keyVariables,
   manifest,
+  METADATA,
   publicKey,
   releaseAssets,
   releaseConfig,
+  releaseMetadata,
   signingMetadata,
   TIMESTAMP_URL,
   trustedFields,
@@ -36,6 +38,8 @@ import {
 const VERSION = '1.4.0';
 const BASE = 'https://github.com/Cadenway/cadenway-desktop/releases/download/v1.4.0/';
 const DATE = '2026-12-13T10:00:00Z';
+const COMMIT = 'c'.repeat(40);
+const PACKAGE = { version: VERSION, cadenway: { 'requires-webapp': '0.4.0' } };
 
 const root = mkdtempSync(join(tmpdir(), 'release-assets-'));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -152,8 +156,10 @@ test('names each asset after its environment, version and platform', () => {
 test('a release holds every package of both environments, the manifests and the checksums', () => {
   const assets = releaseAssets(VERSION);
   // Per environment: 2 x (dmg, app.tar.gz + sig), exe + sig, msi + sig, AppImage + sig, deb,
-  // rpm, and the manifest; then the sums and their signature.
-  assert.equal(assets.length, 2 * (2 * 3 + 4 + 4 + 1) + 2);
+  // rpm, and the manifest; then the release metadata, the sums and their signature.
+  assert.equal(assets.length, 2 * (2 * 3 + 4 + 4 + 1) + 3);
+  assert.equal(assets.length, 33);
+  assert.ok(assets.includes('release-metadata.json'));
   assert.equal(new Set(assets).size, assets.length);
   assert.ok(assets.includes('update-staging.json'));
   assert.ok(assets.includes('SHA256SUMS.asc'));
@@ -270,6 +276,13 @@ function completeRelease() {
     const content = manifest(dir, environment, VERSION, BASE, DATE, currentKey(environment));
     writeFileSync(join(dir, `update-${environment}.json`), JSON.stringify(content));
   }
+  const metadata = releaseMetadata({
+    version: VERSION,
+    commit: COMMIT,
+    packageJson: PACKAGE,
+    keys: updaterKeys(variables()),
+  });
+  writeFileSync(join(dir, METADATA), JSON.stringify(metadata));
   writeFileSync(join(dir, 'SHA256SUMS'), checksums(dir));
   writeFileSync(join(dir, 'SHA256SUMS.asc'), 'signature');
   return dir;
@@ -469,4 +482,72 @@ test('the workflow commands read the keys and files they are given, and print no
   assert.equal(run(['check-digests', VERSION, file, listed]).status, 0);
   writeFileSync(listed, JSON.stringify(assets.slice(1)));
   assert.equal(run(['check-digests', VERSION, file, listed]).status, 1);
+});
+
+test('the release metadata binds the version, commit, web application floor and updater keys', () => {
+  const hex = (key) => key.id.toString('hex');
+  assert.deepEqual(
+    releaseMetadata({
+      version: VERSION,
+      commit: COMMIT,
+      packageJson: PACKAGE,
+      keys: updaterKeys(variables()),
+    }),
+    {
+      version: VERSION,
+      commit: COMMIT,
+      requiresWebapp: '0.4.0',
+      updaterKeys: {
+        staging: { signing: hex(KEYS.staging), embedded: [hex(KEYS.staging)] },
+        production: { signing: hex(KEYS.production), embedded: [hex(KEYS.production)] },
+      },
+    },
+  );
+  // During a rotation the packages are signed with the current key, the shells embed the next.
+  const rotating = releaseMetadata({
+    version: VERSION,
+    commit: COMMIT,
+    packageJson: PACKAGE,
+    keys: updaterKeys(variables({ TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION: NEXT.text })),
+  });
+  assert.deepEqual(rotating.updaterKeys.production, {
+    signing: hex(KEYS.production),
+    embedded: [hex(NEXT)],
+  });
+  assert.deepEqual(rotating.updaterKeys.staging.embedded, [hex(KEYS.staging)]);
+  const keys = updaterKeys(variables());
+  const make = (overrides) =>
+    releaseMetadata({ version: VERSION, commit: COMMIT, packageJson: PACKAGE, keys, ...overrides });
+  assert.throws(() => make({ commit: 'main' }), /not a SHA/);
+  assert.throws(
+    () => make({ packageJson: { ...PACKAGE, version: '1.3.0' } }),
+    /not version 1\.4\.0/,
+  );
+  for (const floor of [undefined, '0.4', '0.4.0-rc.1', '>=0.4.0', 4]) {
+    assert.throws(
+      () => make({ packageJson: { version: VERSION, cadenway: { 'requires-webapp': floor } } }),
+      /requires-webapp/,
+      String(floor),
+    );
+  }
+});
+
+test('the metadata command writes release-metadata.json and prints no key', () => {
+  const script = fileURLToPath(new URL('./release-assets.mjs', import.meta.url));
+  const dir = directory();
+  const packageFile = join(dir, 'package.json');
+  writeFileSync(packageFile, JSON.stringify(PACKAGE));
+  const result = spawnSync(
+    process.execPath,
+    [script, 'metadata', dir, VERSION, COMMIT, packageFile],
+    {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, ...variables() },
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(!result.stdout.includes(KEYS.staging.text));
+  const written = JSON.parse(readFileSync(join(dir, METADATA), 'utf8'));
+  assert.equal(written.commit, COMMIT);
+  assert.equal(written.updaterKeys.staging.signing, KEYS.staging.id.toString('hex'));
 });

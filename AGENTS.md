@@ -70,7 +70,7 @@ src-tauri/
 - The web application owns the bridge contract (`DesktopBridge`, `src/app/core/desktop`);
   `bridge/` implements it and grows by additions only, each method with its own capability name.
 - Release, signing and the update manifest follow the plan and [docs/release.md](docs/release.md):
-  `release.yml` builds, signs and publishes each release, with `update-<env>.json` among its
+  `release.yml` builds, signs and publishes each release, with `update-<env>.json` and `release-metadata.json` among its
   assets; the Deploy workflow of this repository writes it to
   `environments/<env>/desktop/update.json` in cadenway-ops, which serves it. Only the release
   builds have an updater; `package.json` declares `cadenway.requires-webapp`, the oldest web

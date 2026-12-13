@@ -1,26 +1,35 @@
-// Checks of the Deploy workflow (deploy.yml): dependency-free, it reads files the workflow fetched
-// and prints names, versions and digests only. Each command fails with `::error::<reason>`.
+// Checks of the Deploy workflow (deploy.yml, through deploy-release.sh): dependency-free, it reads
+// files the workflow fetched and prints names, versions, key IDs and digests only. Each command
+// fails with `::error::<reason>`.
 //
 //   node deploy-checks.mjs inputs <version> <environment>
 //     Fails unless the version is a release version (1.4.0; prereleases are refused) and the
 //     environment is staging or production. Prints the environment's cadenway-ops folder.
 //   node deploy-checks.mjs release <version> <commit> <release file>
 //     Fails unless the release (GET /repos/{repo}/releases/tags/v<version>) is that version's
-//     published release, not a draft nor a prerelease, and does not target another commit than
-//     the tag's. Prints the release ID.
-//   node deploy-checks.mjs assets <version> <environment> <repository> <assets file> <dir>
+//     published, immutable release, not a draft nor a prerelease, and does not target another
+//     commit than the tag's. Prints the release ID.
+//   node deploy-checks.mjs asset-id <assets file> <name>
+//     Prints the ID of the one uploaded asset of that name.
+//   node deploy-checks.mjs assets <version> <environment> <repository> <commit> <assets file> <dir>
+//       <package.json> [commit=<sha>] [sums=<sha256>] [manifest=<sha256>] [metadata=<sha256>]
 //     Fails unless the release's assets (one JSON object per line: id, name, state, digest as the
 //     API lists them) are exactly the files SHA256SUMS lists, with GitHub's digest of each equal to
-//     its line, and SHA256SUMS, SHA256SUMS.asc and update-<environment>.json are among them; the
-//     directory holds the downloaded SHA256SUMS and update-<environment>.json, whose bytes must
-//     have GitHub's digest, and the manifest must be one cadenway-ops serves (the checks of its
-//     agent) for this version, every installer an asset of this release. Prints the manifest's
-//     SHA-256.
-//   node deploy-checks.mjs floor <package.json>
-//     Prints `cadenway.requires-webapp`, the oldest web application the release works with.
+//     its line; SHA256SUMS, SHA256SUMS.asc, release-metadata.json and update-<environment>.json are
+//     among them, and the directory's downloaded copies have GitHub's digest; the metadata names
+//     this version and commit, and a floor equal to the package.json of the commit; the manifest
+//     is one cadenway-ops serves (the checks of its agent) for this version, every installer an
+//     asset of this release, every signature made with the key the metadata says signs the
+//     environment. Each pinned value given must be equal. Prints `name=value` lines: commit,
+//     floor, sums, manifest, metadata.
 //   node deploy-checks.mjs webapp <floor> <versions.env>
 //     Fails unless the WEBAPP_VERSION of the environment (cadenway-ops versions.env) is at least
 //     the floor.
+//   node deploy-checks.mjs deployed <update.json>
+//     Prints the version the environment's feed offers now, or nothing when it has no manifest.
+//   node deploy-checks.mjs keys <environment> <manifest> <deployed release-metadata.json>
+//     Fails unless the manifest's packages are signed with a key the shells of the deployed
+//     release embed for that environment.
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -142,6 +151,12 @@ export function checkRelease(version, commit, release) {
   }
   if (release.draft !== false) throw new Error(`v${version} is a draft release, not published`);
   if (release.prerelease !== false) throw new Error(`v${version} is a prerelease`);
+  // Immutable releases lock the tag and the assets at publication: what the check saw stays.
+  if (release.immutable !== true) {
+    throw new Error(
+      `v${version} is not an immutable release: its assets could change after the check; enable immutable releases and release a new version`,
+    );
+  }
   // release-please names the branch or the commit; a commit must be the tag's.
   const target = release.target_commitish;
   if (typeof target === 'string' && /^[0-9a-f]{40}$/.test(target) && target !== commit) {
@@ -303,24 +318,134 @@ function sha256(data) {
   return createHash('sha256').update(data).digest('hex');
 }
 
+/** The release's own description, written by release.yml. */
+export const METADATA = 'release-metadata.json';
+const KEY_ID = /^[0-9a-f]{16}$/;
+
 /**
- * Checks a release's assets and the update manifest of an environment.
+ * The ID of the updater key that made a signature (a `.sig` file's content, as the manifest
+ * carries it): the 8 bytes after the algorithm in a minisign signature, in hexadecimal.
  *
- * @param {{ version: string, environment: string, repository: string, assets: string, sums: Buffer, manifest: Buffer }} inputs
- *   The asset list the workflow wrote, and the bytes of SHA256SUMS and update-<environment>.json
- *   it downloaded.
- * @returns {string} The SHA-256 of the manifest.
+ * @param {unknown} signature
+ * @returns {string}
  */
-export function checkAssets({ version, environment, repository, assets, sums, manifest }) {
+export function signatureKeyId(signature) {
+  const lines =
+    typeof signature === 'string'
+      ? Buffer.from(signature.trim(), 'base64').toString('utf8').split('\n')
+      : [];
+  const raw = Buffer.from((lines[1] ?? '').replace(/\r$/, ''), 'base64');
+  const algorithm = raw.subarray(0, 2).toString('latin1');
+  if (
+    !lines[0]?.startsWith('untrusted comment: ') ||
+    raw.length !== 74 ||
+    !['Ed', 'ED'].includes(algorithm)
+  ) {
+    throw new Error('not an updater signature');
+  }
+  return raw.subarray(2, 10).toString('hex');
+}
+
+/**
+ * The ID of the key that signed every package of a manifest: one key for all platforms.
+ *
+ * @param {string} text The manifest.
+ * @returns {string}
+ */
+export function manifestKeyId(text) {
+  const ids = new Set();
+  for (const [platform, entry] of Object.entries(JSON.parse(text).platforms ?? {})) {
+    try {
+      ids.add(signatureKeyId(entry?.signature));
+    } catch {
+      throw new Error(`${platform}: not an updater signature`);
+    }
+  }
+  if (ids.size !== 1) throw new Error('the packages of the manifest are not signed with one key');
+  return [...ids][0];
+}
+
+/**
+ * Reads release-metadata.json and checks it describes this release: its version, the commit the
+ * tag names, a release version as the web application floor, and for each environment the key
+ * ID that signs and the key IDs the shells embed.
+ *
+ * @param {string} text
+ * @param {string} version
+ * @param {string} commit
+ * @returns {{ version: string, commit: string, requiresWebapp: string, updaterKeys: Record<string, { signing: string, embedded: string[] }> }}
+ */
+export function checkMetadata(text, version, commit) {
+  let metadata;
+  try {
+    metadata = JSON.parse(text);
+  } catch {
+    throw new Error(`${METADATA} is not JSON`);
+  }
+  if (metadata === null || typeof metadata !== 'object')
+    throw new Error(`${METADATA} is not an object`);
+  releaseVersion(version, 'the version of the release');
+  if (!COMMIT.test(commit ?? '')) throw new Error(`${METADATA} names no commit`);
+  if (metadata.version !== version)
+    throw new Error(`${METADATA} is not the metadata of ${version}`);
+  if (metadata.commit !== commit) {
+    throw new Error(
+      `${METADATA} was built from ${metadata.commit}, not from the tag's commit ${commit}`,
+    );
+  }
+  releaseVersion(metadata.requiresWebapp, `the requiresWebapp of ${METADATA}`);
+  for (const environment of Object.keys(OPS_FOLDERS)) {
+    const keys = metadata.updaterKeys?.[environment];
+    if (
+      !KEY_ID.test(keys?.signing ?? '') ||
+      !Array.isArray(keys.embedded) ||
+      keys.embedded.length === 0 ||
+      !keys.embedded.every((id) => typeof id === 'string' && KEY_ID.test(id))
+    ) {
+      throw new Error(`${METADATA} has no updater key IDs for ${environment}`);
+    }
+  }
+  return metadata;
+}
+
+/**
+ * Checks a release's assets, its metadata and the update manifest of an environment.
+ *
+ * @param {{ version: string, environment: string, repository: string, commit: string, assets: string, sums: Buffer, manifest: Buffer, metadata: Buffer, packageJson: string, pinned?: Record<string, string> }} inputs
+ *   The asset list the workflow wrote; the bytes of SHA256SUMS, update-<environment>.json and
+ *   release-metadata.json it downloaded; the package.json of the commit; and the values an
+ *   earlier check of the same run pinned (commit, sums, manifest, metadata), each optional.
+ * @returns {{ commit: string, floor: string, sums: string, manifest: string, metadata: string }}
+ */
+export function checkAssets({
+  version,
+  environment,
+  repository,
+  commit,
+  assets,
+  sums,
+  manifest,
+  metadata,
+  packageJson,
+  pinned = {},
+}) {
   inputs(version, environment);
   if (!REPOSITORY.test(repository ?? '')) throw new Error('not a repository (owner/name)');
+  if (!COMMIT.test(commit ?? '')) throw new Error(`tag v${version} names no commit`);
   const listed = parseAssets(assets);
   const manifestName = `update-${environment}.json`;
-  for (const name of ['SHA256SUMS', 'SHA256SUMS.asc', manifestName]) {
+  for (const name of ['SHA256SUMS', 'SHA256SUMS.asc', METADATA, manifestName]) {
     if (!listed.has(name)) throw new Error(`the release of v${version} has no ${name}`);
   }
-  if (sha256(sums) !== listed.get('SHA256SUMS').digest) {
-    throw new Error('the SHA256SUMS downloaded does not have its GitHub digest');
+  const digests = { sums: sha256(sums), manifest: sha256(manifest), metadata: sha256(metadata) };
+  for (const [key, name] of [
+    ['sums', 'SHA256SUMS'],
+    ['manifest', manifestName],
+    ['metadata', METADATA],
+  ]) {
+    if (digests[key] !== listed.get(name).digest) {
+      throw new Error(`the ${name} downloaded does not have its GitHub digest`);
+    }
   }
   const expected = parseSums(sums.toString('utf8'));
   const names = [...new Set([...listed.keys(), ...expected.keys()])]
@@ -330,12 +455,78 @@ export function checkAssets({ version, environment, repository, assets, sums, ma
   if (differing.length > 0) {
     throw new Error(`the release's assets differ from its SHA256SUMS: [${differing.join(', ')}]`);
   }
-  const digest = sha256(manifest);
-  if (digest !== listed.get(manifestName).digest) {
-    throw new Error(`the ${manifestName} downloaded does not have its GitHub digest`);
+  const described = checkMetadata(metadata.toString('utf8'), version, commit);
+  const declared = webappFloor(packageJson);
+  if (declared !== described.requiresWebapp) {
+    throw new Error(
+      `the package.json of v${version} declares cadenway-webapp ${declared}, its build ${described.requiresWebapp}`,
+    );
   }
-  checkManifest(manifest.toString('utf8'), version, repository, new Set(names));
-  return digest;
+  const manifestText = manifest.toString('utf8');
+  checkManifest(manifestText, version, repository, new Set(names));
+  const signing = manifestKeyId(manifestText);
+  if (signing !== described.updaterKeys[environment].signing) {
+    throw new Error(
+      `${manifestName} is signed with key ${signing}, not with ${described.updaterKeys[environment].signing}, the key of ${METADATA}`,
+    );
+  }
+  const result = { commit, floor: described.requiresWebapp, ...digests };
+  for (const [key, value] of Object.entries(pinned)) {
+    if (!Object.hasOwn(result, key) || key === 'floor') throw new Error(`nothing to pin as ${key}`);
+    if (result[key] !== value) {
+      throw new Error(
+        `${key} of v${version} changed since the check: ${result[key]}, not ${value}`,
+      );
+    }
+  }
+  return result;
+}
+
+/**
+ * Reads the version the environment's feed offers now, from its manifest in cadenway-ops.
+ *
+ * @param {string | null} text The manifest, or null when the environment has none.
+ * @returns {string | null}
+ */
+export function deployedVersion(text) {
+  if (text === null) return null;
+  let manifest;
+  try {
+    manifest = JSON.parse(text);
+  } catch {
+    throw new Error('the update.json the environment offers now is not JSON');
+  }
+  const version = manifest?.version;
+  return releaseVersion(version, 'the version the environment offers now');
+}
+
+/**
+ * Checks the shells of the deployed release can install a manifest's packages: its signing key
+ * must be one they embed for the environment. Across an updater key rotation, an older release
+ * signed with a retired key would pass every other check, then be refused by every shell.
+ *
+ * @param {string} environment
+ * @param {string} manifestText The manifest about to be written.
+ * @param {string} deployedMetadata release-metadata.json of the release the feed offers now.
+ * @returns {string} The signing key ID.
+ */
+export function checkKeys(environment, manifestText, deployedMetadata) {
+  if (!Object.hasOwn(OPS_FOLDERS, environment ?? '')) throw new Error('not an environment');
+  const signing = manifestKeyId(manifestText);
+  let metadata;
+  try {
+    metadata = JSON.parse(deployedMetadata);
+  } catch {
+    throw new Error(`the ${METADATA} of the deployed release is not JSON`);
+  }
+  checkMetadata(deployedMetadata, metadata?.version, metadata?.commit);
+  const embedded = metadata.updaterKeys[environment].embedded;
+  if (!embedded.includes(signing)) {
+    throw new Error(
+      `the packages are signed with key ${signing}, but the shells of ${metadata.version}, which ${environment} offers now, embed only [${embedded.join(', ')}]: they would refuse it; release a new version signed with a key they embed`,
+    );
+  }
+  return signing;
 }
 
 /**
@@ -425,24 +616,64 @@ function main([command, ...args]) {
       console.log(checkRelease(version, commit, release));
       break;
     }
+    case 'asset-id': {
+      const [file, name] = args;
+      const asset = parseAssets(readFileSync(file, 'utf8')).get(name);
+      if (!Number.isSafeInteger(asset?.id) || asset.id <= 0) {
+        throw new Error(`the release has no ${name}`);
+      }
+      console.log(asset.id);
+      break;
+    }
     case 'assets': {
-      const [version, environment, repository, assetsFile, dir] = args;
+      const [version, environment, repository, commit, assetsFile, dir, packageFile, ...rest] =
+        args;
       // Checked before it names a file.
       inputs(version, environment);
-      const digest = checkAssets({
+      const pinned = {};
+      for (const pin of rest) {
+        const match = /^(commit|sums|manifest|metadata)=([0-9a-f]+)$/.exec(pin);
+        if (match === null) throw new Error('a pinned value is not name=<hex>');
+        pinned[match[1]] = match[2];
+      }
+      const result = checkAssets({
         version,
         environment,
         repository,
+        commit,
         assets: readFileSync(assetsFile, 'utf8'),
         sums: readFileSync(join(dir, 'SHA256SUMS')),
         manifest: readFileSync(join(dir, `update-${environment}.json`)),
+        metadata: readFileSync(join(dir, METADATA)),
+        packageJson: readFileSync(packageFile, 'utf8'),
+        pinned,
       });
-      console.log(digest);
+      for (const [name, value] of Object.entries(result)) console.log(`${name}=${value}`);
       break;
     }
-    case 'floor': {
+    case 'deployed': {
       const [file] = args;
-      console.log(webappFloor(readFileSync(file, 'utf8')));
+      let text = null;
+      try {
+        text = readFileSync(file, 'utf8');
+      } catch (error) {
+        if (error?.code !== 'ENOENT')
+          throw new Error('the update.json of the environment cannot be read');
+      }
+      const version = deployedVersion(text);
+      if (version !== null) console.log(version);
+      break;
+    }
+    case 'keys': {
+      const [environment, manifestFile, metadataFile] = args;
+      const signing = checkKeys(
+        environment,
+        readFileSync(manifestFile, 'utf8'),
+        readFileSync(metadataFile, 'utf8'),
+      );
+      console.log(
+        `the shells ${environment} offers now embed key ${signing}, which signs this release`,
+      );
       break;
     }
     case 'webapp': {
@@ -459,7 +690,9 @@ function main([command, ...args]) {
       break;
     }
     default:
-      throw new Error('usage: deploy-checks.mjs inputs|release|assets|floor|webapp ...');
+      throw new Error(
+        'usage: deploy-checks.mjs inputs|release|asset-id|assets|webapp|deployed|keys ...',
+      );
   }
 }
 

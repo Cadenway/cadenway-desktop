@@ -58,9 +58,10 @@ src-tauri/
 └─ tauri.production.updater.conf.json  # the same for production, merged over its overlay
 .github/workflows/
 ├─ release.yml              # release-please, then the signed builds and the published release
-├─ release-assets.mjs       # names, updater manifests and checksums of the release's assets
+├─ release-assets.mjs       # names, updater manifests, metadata and checksums of the assets
 ├─ deploy.yml               # by hand: a released version's manifest into cadenway-ops
-└─ deploy-checks.mjs        # the release, manifest and web application checks of a deploy
+├─ deploy-release.sh        # fetches and verifies one published release for a deploy
+└─ deploy-checks.mjs        # the release, manifest, key and web application checks
 ```
 
 How a release is cut, signed and deployed, and how a deploy rolls back: [release](release.md).

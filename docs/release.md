@@ -50,9 +50,10 @@ workflow writes it into cadenway-ops, by hand.
    verifies every updater signature (the minisign Ed25519 signature of the file and of its trusted
    comment) against the environment's current public key, `TAURI_UPDATER_PUBKEY_<ENV>`, and that
    it names the version; writes `update-staging.json` and `update-production.json`, the updater
-   manifests whose URLs are this release's assets; `SHA256SUMS` over every asset; `SHA256SUMS.asc`
-   with the GPG release key, in a keyring made for the step and removed after it; checks the
-   release is complete (32 assets); records the SHA-256 of each asset (`release-digests.json`);
+   manifests whose URLs are this release's assets; `release-metadata.json` (below);
+   `SHA256SUMS` over every asset; `SHA256SUMS.asc` with the GPG release key, in a keyring made for
+   the step and removed after it; checks the release is complete (33 assets); records the SHA-256
+   of each asset (`release-digests.json`);
    attests the provenance of every asset (`actions/attest-build-provenance`); and keeps the assets
    and their digests as workflow artifacts (`release-assets`, `release-digests`, 30 days).
 5. **Upload to the draft release** (`upload`): it checks the `release-assets` artifact against the
@@ -61,9 +62,32 @@ workflow writes it into cadenway-ops, by hand.
 6. **Publish the release** (`publish`), once every job above succeeded: it compares GitHub's digest
    of each asset of the draft (or the asset downloaded again when GitHub gives none) with the
    recorded digests, then, immediately before publication, checks that the tag still names the
-   released commit, and publishes. A failed job leaves the draft unpublished: re-run the failed
+   released commit, and publishes. With immutable releases on (see below), publication locks the
+   tag and the assets; the job then fails if the published release is not immutable, which Deploy
+   would refuse. A failed job before publication leaves the draft unpublished: re-run the failed
    jobs (the upload and the publication reuse the assembled bytes), or delete the draft and its tag
    and release again with a new commit.
+
+`release-metadata.json` binds a deploy to what was built:
+
+```json
+{
+  "version": "1.4.0",
+  "commit": "<the commit the builds and the assembly checked out>",
+  "requiresWebapp": "0.4.0",
+  "updaterKeys": {
+    "staging": { "signing": "<key ID>", "embedded": ["<key ID>"] },
+    "production": { "signing": "<key ID>", "embedded": ["<key ID>"] }
+  }
+}
+```
+
+`requiresWebapp` is `cadenway.requires-webapp` of `package.json` at that commit, whose `version`
+must be the released one. A key ID is the 8-byte minisign key ID, in hexadecimal, as it appears in
+the public key and in each signature: `signing` is the key that signed the environment's packages
+(`TAURI_UPDATER_PUBKEY_<ENV>`), `embedded` the one key its shells embed and so trust for their next
+update (`TAURI_UPDATER_NEXT_PUBKEY_<ENV>` during a rotation, otherwise the same key; Tauri's
+updater takes a single public key, so the list has one entry).
 
 Every job that runs the repository's scripts checks out the released commit; the jobs that may
 write (`upload`, `publish`) hold no other secret than their `GITHUB_TOKEN`.
@@ -80,8 +104,16 @@ one of them, so no pull request and no other branch can read one. Do not add a r
 `release` nor `release-windows-signing`: the preflight and release-please jobs run in `release` on
 every push to `main`, which a reviewer would hold; the review of the release pull request is the
 approval. Add **required reviewers to `production`**, as in the other repositories: they approve
-each production deploy. `staging` has no reviewer. These settings cannot be set from the
-repository's files.
+each production deploy. `staging` has no reviewer.
+
+Turn on **immutable releases** (the repository's release immutability setting, or the
+organization's policy) **before the first release**: Deploy refuses a release that is not immutable, so its tag
+and assets cannot change after the check. A draft stays editable, which the release workflow needs
+to attach the assets; publication makes it immutable. Enabling the setting does not convert a
+release already published: a release published without it can never be deployed, only followed by
+a new one. No release of this repository exists yet, and the setting is off today.
+
+These settings cannot be set from the repository's files.
 
 | Name                                            | Kind     | Where                                                                | Holds                                                                                                         | Created by                                                   |
 | ----------------------------------------------- | -------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
@@ -172,24 +204,33 @@ which the GitOps agent of the environment's host checks and publishes on
 `https://updates.<domain>/desktop/update.json`; the shells read it at start-up and every six
 hours. Nothing reaches a server from this repository.
 
-1. **Check the release** (`check`, no secret, before any approval). With the checks of
-   `.github/workflows/deploy-checks.mjs`, taken from the workflow's own commit so that a rollback
-   to a release older than them is checked too, it refuses:
+1. **Check the release** (`check`, no secret, before any approval). With
+   `.github/workflows/deploy-release.sh` and the checks of `deploy-checks.mjs`, both taken from
+   the workflow's own commit so that a rollback to a release older than them is checked too, it
+   refuses:
    - a run from another branch than `main`, a version that is not `X.Y.Z` (prereleases and build
      metadata included), an environment other than `staging` or `production`;
-   - a tag `vX.Y.Z` that does not exist, a release of it that is missing, a draft or a prerelease,
-     or that targets another commit than the tag's;
+   - a tag `vX.Y.Z` that does not exist, a release of it that is missing, a draft, a prerelease,
+     not immutable, or that targets another commit than the tag's;
    - a release whose assets differ from its `SHA256SUMS`: every asset but `SHA256SUMS` and
      `SHA256SUMS.asc` must be listed there with GitHub's own digest of the asset, every line must
-     be an asset, and `SHA256SUMS`, `SHA256SUMS.asc` and `update-<environment>.json` must be
-     there. The downloaded `SHA256SUMS` and manifest must have their GitHub digest;
+     be an asset, and `SHA256SUMS`, `SHA256SUMS.asc`, `release-metadata.json` and
+     `update-<environment>.json` must be there. The downloaded `SHA256SUMS`, metadata and manifest
+     must have their GitHub digest;
+   - a `release-metadata.json` of another version, built from another commit than the one the tag
+     names, or whose `requiresWebapp` differs from `cadenway.requires-webapp` of `package.json` at
+     that commit (only a cross-check: the floor used is the metadata's, bound to the build);
    - a manifest that the cadenway-ops agent would refuse (one JSON object, a SemVer `version`, an
      RFC 3339 `pub_date` that exists, string `notes`, per platform an `https://` address on a
-     domain name and a signature), that offers another version, or whose installers are not assets
-     of this very release;
-   - a manifest or `SHA256SUMS` without a provenance attestation of `release.yml` on `main`
-     (`gh attestation verify`): the bytes were built by the release workflow, not uploaded by hand;
-   - a `package.json` at the tag's commit without a `cadenway.requires-webapp` release version.
+     domain name and a signature), that offers another version, whose installers are not assets
+     of this very release, or whose packages are not all signed with the key the metadata names
+     for the environment;
+   - a `SHA256SUMS`, metadata or manifest without a provenance attestation of `release.yml` on
+     `main` (`gh attestation verify`): the bytes were built by the release workflow, not uploaded
+     by hand.
+
+   It pins the tag's commit and the SHA-256 of the attested `SHA256SUMS`, metadata and manifest
+   for the deploy job.
 
    `release-digests.json` is a workflow artifact of the release run, kept 30 days, not a release
    asset: the deploy relies on `SHA256SUMS`, GitHub's digests and the attestations, which stay with
@@ -198,17 +239,27 @@ hours. Nothing reaches a server from this repository.
 
 2. **Approval**: a reviewer of the `production` environment approves a production deploy. Several
    requests can wait at once; approve the one you want.
-3. **Write** (`deploy`, environment `staging` or `production`). It checks again that the tag, the
-   release and the manifest's digest are what the check saw, then, with a token of the Cadenway
-   deploy app (`CADENWAY_DEPLOY_APP_CLIENT_ID`, `CADENWAY_DEPLOY_KEY`) limited to the contents of
-   cadenway-ops, it checks out cadenway-ops `main` and, up to five times:
+3. **Write** (`deploy`, environment `staging` or `production`). Before any token for cadenway-ops
+   exists, it runs every check again and requires the tag's commit and the digests of
+   `SHA256SUMS`, the metadata and the manifest to be the pinned ones, every asset still matching
+   that `SHA256SUMS`: an installer and its line of `SHA256SUMS` replaced during the approval are
+   refused. Then, with a token of the Cadenway deploy app (`CADENWAY_DEPLOY_APP_CLIENT_ID`,
+   `CADENWAY_DEPLOY_KEY`) limited to the contents of cadenway-ops, it checks out cadenway-ops
+   `main` and, up to five times:
    - starts again from the latest `main`;
    - refuses to land after a later run of this workflow for the same environment, read from the
      `Deploy-Run: cadenway-desktop <folder> <run number>` trailers, so an earlier request never
      undoes a later one, a rollback included;
    - refuses when `WEBAPP_VERSION` of `environments/<folder>/versions.env` is missing or older
-     than the release's `cadenway.requires-webapp` (SemVer order: `0.4.0-rc.1` is older than
-     `0.4.0`), since the window would show a web application without the bridge's contract;
+     than the release's `requiresWebapp` (SemVer order: `0.4.0-rc.1` is older than `0.4.0`),
+     since the window would show a web application without the bridge's contract;
+   - reads the version the environment offers now (`environments/<folder>/desktop/update.json`),
+     fetches and verifies that release the same way (immutable, assets, metadata, attestations),
+     and refuses when the key that signed the packages to deploy is not among the keys its shells
+     embed for the environment (`updaterKeys.<environment>.embedded`): those shells would refuse
+     the update. With no manifest yet (the first deploy) it says so and skips this check; when the
+     environment already offers this version, its shells have nothing to install and the check is
+     skipped too;
    - copies the manifest's bytes, checked against the digest once more, to
      `environments/<folder>/desktop/update.json`, and commits as `cadenway-deploy[bot]`
      `chore(deploy): desktop <version> to <folder>` with the `Deploy-Run` trailer, the shape of the
@@ -225,6 +276,15 @@ hours. Nothing reaches a server from this repository.
 checks and the shells install the version the feed offers, lower included. Removing the manifest
 (no update offered at all) is a pull request in cadenway-ops, not a Deploy.
 
+A rollback across an updater key rotation is refused: once the environment offers a release whose
+shells embed the next key, an older release signed with the retired key cannot be installed by
+them. Recover with a new release signed with a key they embed: revert the faulty change on `main`
+(or cherry-pick the old code), release it as a new version (signed with the environment's current
+`TAURI_SIGNING_PRIVATE_KEY_<ENV>`, which must be the key those shells embed), and deploy that
+version. A version the environment offers whose release cannot be verified (a manifest written by
+hand in cadenway-ops, for example) blocks every deploy of that environment until a cadenway-ops pull
+request restores a released manifest.
+
 A deploy of the web application does not read the desktop's floor: before rolling the web
 application of an environment back below the `cadenway.requires-webapp` of the desktop version it
 offers, deploy a desktop version whose floor allows it.
@@ -240,6 +300,10 @@ offers, deploy a desktop version whose floor allows it.
   3. Once the installed base has updated to it, set `TAURI_SIGNING_PRIVATE_KEY_<ENV>` and its
      password (in both environments) to the next pair, `TAURI_UPDATER_PUBKEY_<ENV>` to its public
      key, and empty `TAURI_UPDATER_NEXT_PUBKEY_<ENV>`. The following releases are signed with it.
+
+  While the environment offers the release of step 2, Deploy accepts only releases signed with the
+  next key, the one its shells embed: do step 3 before the next release of that environment, and
+  roll back below step 2 only as a new release (see Deploying and rolling back).
 
   A shell older than step 2 cannot install a release signed with the new key: it must be
   reinstalled by hand. A lost or leaked private key without that transition leaves every shell

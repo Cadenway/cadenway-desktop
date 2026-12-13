@@ -10,15 +10,21 @@ import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+  METADATA,
   OPS_FOLDERS,
   checkAssets,
+  checkKeys,
   checkManifest,
+  checkMetadata,
   checkRelease,
   checkWebapp,
   compareVersions,
+  deployedVersion,
   inputs,
+  manifestKeyId,
   parseAssets,
   parseSums,
+  signatureKeyId,
   webappFloor,
   webappVersion,
 } from './deploy-checks.mjs';
@@ -28,11 +34,29 @@ const REPOSITORY = 'Cadenway/cadenway-desktop';
 const COMMIT = 'a'.repeat(40);
 const BASE = `https://github.com/${REPOSITORY}/releases/download/v${VERSION}/`;
 const SCRIPT = fileURLToPath(new URL('./deploy-checks.mjs', import.meta.url));
+/** Updater key IDs: each environment's, and the next one of a rotation. */
+const KEY = {
+  staging: '1122334455667788',
+  production: '99aabbccddeeff00',
+  next: '0102030405060708',
+};
+const PACKAGE = JSON.stringify({ version: VERSION, cadenway: { 'requires-webapp': '0.4.0' } });
 
 const root = mkdtempSync(join(tmpdir(), 'deploy-checks-'));
 after(() => rmSync(root, { recursive: true, force: true }));
 
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
+
+/** A `.sig` file's content as the manifest carries it, made with the key of that ID. */
+function signatureBy(keyId, name) {
+  const line = Buffer.concat([
+    Buffer.from('ED', 'latin1'),
+    Buffer.from(keyId, 'hex'),
+    Buffer.alloc(64, 7),
+  ]).toString('base64');
+  const text = `untrusted comment: signature from tauri secret key\n${line}\ntrusted comment: timestamp:1\tfile:${name}\tversion:${VERSION}\n${Buffer.alloc(64, 9).toString('base64')}\n`;
+  return Buffer.from(text).toString('base64');
+}
 
 /** The updater packages of one environment, as the release names them. */
 const packages = (environment) =>
@@ -43,31 +67,46 @@ const packages = (environment) =>
     ['linux-x86_64', 'linux-x86_64.AppImage'],
   ].map(([platform, part]) => [platform, `cadenway-desktop-${environment}-${VERSION}-${part}`]);
 
-/** An update manifest as release.yml writes it. */
-function manifestOf(environment, overrides = {}) {
+/** An update manifest as release.yml writes it, signed with the environment's key. */
+function manifestOf(environment, overrides = {}, keyId = KEY[environment]) {
   const platforms = Object.fromEntries(
     packages(environment).map(([platform, name]) => [
       platform,
-      { signature: `signature of ${name}`, url: `${BASE}${name}` },
+      { signature: signatureBy(keyId, name), url: `${BASE}${name}` },
     ]),
   );
   return { version: VERSION, pub_date: '2026-12-13T10:00:00Z', platforms, ...overrides };
+}
+
+/** release-metadata.json as release.yml writes it. */
+function metadataOf(overrides = {}) {
+  return {
+    version: VERSION,
+    commit: COMMIT,
+    requiresWebapp: '0.4.0',
+    updaterKeys: {
+      staging: { signing: KEY.staging, embedded: [KEY.staging] },
+      production: { signing: KEY.production, embedded: [KEY.production] },
+    },
+    ...overrides,
+  };
 }
 
 /**
  * A published release: its files, SHA256SUMS over them, and the asset list as the workflow writes
  * it (one JSON object per line).
  */
-function release({ manifest = {}, mutate = (files) => files } = {}) {
+function release({ manifest = {}, metadata = {}, mutate = (files) => files } = {}) {
   let files = {};
   for (const environment of ['staging', 'production']) {
     for (const [, name] of packages(environment)) {
       files[name] = Buffer.from(`package ${name}`);
-      files[`${name}.sig`] = Buffer.from(`signature of ${name}`);
+      files[`${name}.sig`] = Buffer.from(signatureBy(KEY[environment], name));
     }
     const content = { ...manifestOf(environment), ...(manifest[environment] ?? {}) };
     files[`update-${environment}.json`] = Buffer.from(`${JSON.stringify(content, null, 2)}\n`);
   }
+  files[METADATA] = Buffer.from(`${JSON.stringify(metadataOf(metadata), null, 2)}\n`);
   const sums = Object.keys(files)
     .sort()
     .map((name) => `${sha256(files[name])}  ${name}\n`)
@@ -89,14 +128,16 @@ function assetInputs({ files, assets }, environment = 'staging') {
     version: VERSION,
     environment,
     repository: REPOSITORY,
+    commit: COMMIT,
     assets,
     sums: files.SHA256SUMS,
     manifest: files[`update-${environment}.json`],
+    metadata: files[METADATA],
+    packageJson: PACKAGE,
   };
 }
 
 const names = new Set(Object.keys(release().files));
-
 test('the inputs are a release version and an environment, named by its cadenway-ops folder', () => {
   assert.equal(inputs('1.4.0', 'staging'), 'staging');
   assert.equal(inputs('0.10.2', 'production'), 'prod');
@@ -148,12 +189,13 @@ test('versions compare by SemVer precedence, prereleases before their release', 
   assert.throws(() => compareVersions('0.4', '0.4.0'), /not a version/);
 });
 
-test('the release must be the published release of the tag', () => {
+test('the release must be the published, immutable release of the tag', () => {
   const published = {
     id: 42,
     tag_name: 'v1.4.0',
     draft: false,
     prerelease: false,
+    immutable: true,
     target_commitish: 'main',
   };
   assert.equal(checkRelease(VERSION, COMMIT, published), 42);
@@ -164,6 +206,14 @@ test('the release must be the published release of the tag', () => {
     () => checkRelease(VERSION, COMMIT, { ...published, prerelease: true }),
     /prerelease/,
   );
+  // A release published while immutable releases were off keeps mutable assets: never deployed.
+  for (const immutable of [false, undefined, 'true']) {
+    assert.throws(
+      () => checkRelease(VERSION, COMMIT, { ...published, immutable }),
+      /not an immutable release/,
+      String(immutable),
+    );
+  }
   assert.throws(
     () => checkRelease(VERSION, COMMIT, { ...published, tag_name: 'v1.4.1' }),
     /not the release/,
@@ -175,7 +225,6 @@ test('the release must be the published release of the tag', () => {
   assert.throws(() => checkRelease(VERSION, 'main', published), /names no commit/);
   assert.throws(() => checkRelease(VERSION, COMMIT, { ...published, id: '42' }), /no ID/);
 });
-
 test('SHA256SUMS and the asset list are read strictly', () => {
   const digest = 'c'.repeat(64);
   assert.deepEqual(
@@ -201,13 +250,16 @@ test('SHA256SUMS and the asset list are read strictly', () => {
   assert.throws(() => parseAssets('not json\n'), /one JSON object per line/);
 });
 
-test('a complete release yields the SHA-256 of its manifest', () => {
+test('a complete release yields its commit, floor and pinned digests', () => {
   const complete = release();
   for (const environment of ['staging', 'production']) {
-    assert.equal(
-      checkAssets(assetInputs(complete, environment)),
-      sha256(complete.files[`update-${environment}.json`]),
-    );
+    assert.deepEqual(checkAssets(assetInputs(complete, environment)), {
+      commit: COMMIT,
+      floor: '0.4.0',
+      sums: sha256(complete.files.SHA256SUMS),
+      manifest: sha256(complete.files[`update-${environment}.json`]),
+      metadata: sha256(complete.files[METADATA]),
+    });
   }
 });
 
@@ -235,14 +287,16 @@ test('assets that do not match SHA256SUMS are refused', () => {
     /\[cadenway-desktop-production-1\.4\.0-macos-aarch64\.app\.tar\.gz\]/,
   );
 
-  for (const name of ['SHA256SUMS', 'SHA256SUMS.asc', 'update-production.json']) {
+  for (const name of ['SHA256SUMS', 'SHA256SUMS.asc', METADATA, 'update-production.json']) {
     const without = release({ mutate: ({ [name]: _, ...files }) => files });
+    const { files } = release();
     assert.throws(
       () =>
         checkAssets({
           ...assetInputs(without, 'production'),
-          sums: release().files.SHA256SUMS,
-          manifest: release().files['update-production.json'],
+          sums: files.SHA256SUMS,
+          manifest: files['update-production.json'],
+          metadata: files[METADATA],
         }),
       new RegExp(`has no ${name.replaceAll('.', '\\.')}`),
     );
@@ -265,11 +319,143 @@ test('downloaded bytes must have GitHub digest', () => {
     /update-staging\.json downloaded/,
   );
   assert.throws(
+    () => checkAssets({ ...assetInputs(complete), metadata: Buffer.from('{}') }),
+    /release-metadata\.json downloaded/,
+  );
+  assert.throws(
     () => checkAssets({ ...assetInputs(complete), repository: 'Cadenway' }),
     /not a repository/,
   );
 });
 
+test('a release changed after the check is refused against the pinned values', () => {
+  const checked = release();
+  const pinned = checkAssets(assetInputs(checked));
+  const { floor: _, ...pins } = pinned;
+  assert.deepEqual(checkAssets({ ...assetInputs(checked), pinned: pins }), pinned);
+  // During the approval, an installer and its line of SHA256SUMS are replaced; the manifest, the
+  // metadata and every GitHub digest stay consistent, so only the pinned SHA256SUMS tells.
+  const swapped = release({
+    mutate: (files) => {
+      const name = 'cadenway-desktop-staging-1.4.0-windows-x86_64-setup.exe';
+      const other = Buffer.from('another installer');
+      const sums = files.SHA256SUMS.toString('utf8').replace(sha256(files[name]), sha256(other));
+      return { ...files, [name]: other, SHA256SUMS: Buffer.from(sums) };
+    },
+  });
+  checkAssets(assetInputs(swapped));
+  assert.equal(
+    swapped.files['update-staging.json'].equals(checked.files['update-staging.json']),
+    true,
+  );
+  assert.throws(
+    () => checkAssets({ ...assetInputs(swapped), pinned: pins }),
+    /sums of v1\.4\.0 changed since the check/,
+  );
+  const remade = release({ manifest: { staging: { notes: 'Again' } } });
+  assert.throws(
+    () => checkAssets({ ...assetInputs(remade), pinned: { manifest: pins.manifest } }),
+    /manifest of v1\.4\.0 changed/,
+  );
+  assert.throws(
+    () => checkAssets({ ...assetInputs(checked), pinned: { commit: 'b'.repeat(40) } }),
+    /commit of v1\.4\.0 changed/,
+  );
+  const rebuilt = release({ metadata: { requiresWebapp: '0.4.0', extra: 1 } });
+  assert.throws(
+    () => checkAssets({ ...assetInputs(rebuilt), pinned: { metadata: pins.metadata } }),
+    /metadata of v1\.4\.0 changed/,
+  );
+  assert.throws(
+    () => checkAssets({ ...assetInputs(checked), pinned: { floor: '0.4.0' } }),
+    /nothing to pin/,
+  );
+});
+
+test('the metadata binds the release to the tag commit, its floor and its signing key', () => {
+  const other = 'b'.repeat(40);
+  assert.throws(
+    () => checkAssets(assetInputs(release({ metadata: { commit: other } }))),
+    /built from b{40}, not from the tag's commit a{40}/,
+  );
+  assert.throws(
+    () => checkAssets(assetInputs(release({ metadata: { version: '1.3.0' } }))),
+    /not the metadata of 1\.4\.0/,
+  );
+  assert.throws(
+    () => checkAssets(assetInputs(release({ metadata: { requiresWebapp: '0.5.0' } }))),
+    /declares cadenway-webapp 0\.4\.0, its build 0\.5\.0/,
+  );
+  assert.throws(
+    () =>
+      checkAssets({
+        ...assetInputs(release()),
+        packageJson: JSON.stringify({ cadenway: { 'requires-webapp': '0.3.0' } }),
+      }),
+    /declares cadenway-webapp 0\.3\.0, its build 0\.4\.0/,
+  );
+  const unsigned = release({
+    metadata: {
+      updaterKeys: {
+        ...metadataOf().updaterKeys,
+        staging: { signing: KEY.next, embedded: [KEY.next] },
+      },
+    },
+  });
+  assert.throws(
+    () => checkAssets(assetInputs(unsigned)),
+    /update-staging\.json is signed with key 1122334455667788, not with 0102030405060708/,
+  );
+  const mixed = manifestOf('staging');
+  mixed.platforms['linux-x86_64'].signature = signatureBy(KEY.next, 'x');
+  assert.throws(() => manifestKeyId(JSON.stringify(mixed)), /not signed with one key/);
+
+  assert.deepEqual(checkMetadata(JSON.stringify(metadataOf()), VERSION, COMMIT), metadataOf());
+  for (const [overrides, error] of [
+    [{ requiresWebapp: '0.4.0-rc.1' }, /is a prerelease/],
+    [{ requiresWebapp: undefined }, /not a release version/],
+    [{ updaterKeys: undefined }, /no updater key IDs for staging/],
+    [{ updaterKeys: { staging: metadataOf().updaterKeys.staging } }, /for production/],
+    [
+      {
+        updaterKeys: {
+          ...metadataOf().updaterKeys,
+          staging: { signing: KEY.staging, embedded: [] },
+        },
+      },
+      /for staging/,
+    ],
+    [
+      {
+        updaterKeys: {
+          ...metadataOf().updaterKeys,
+          production: { signing: 'XYZ', embedded: [KEY.production] },
+        },
+      },
+      /for production/,
+    ],
+  ]) {
+    assert.throws(
+      () => checkMetadata(JSON.stringify(metadataOf(overrides)), VERSION, COMMIT),
+      error,
+      JSON.stringify(overrides),
+    );
+  }
+  assert.throws(() => checkMetadata('[', VERSION, COMMIT), /not JSON/);
+  assert.throws(() => checkMetadata('{}', VERSION, 'main'), /names no commit/);
+});
+
+test('reads the key ID of an updater signature', () => {
+  assert.equal(signatureKeyId(signatureBy(KEY.production, 'a')), KEY.production);
+  for (const signature of [
+    '',
+    'garbage',
+    5,
+    Buffer.from('untrusted comment: x\nRWQ=\n').toString('base64'),
+  ]) {
+    assert.throws(() => signatureKeyId(signature), /not an updater signature/, String(signature));
+  }
+});
 test('the manifest must offer the version, with installers of this release only', () => {
   const offered = release({ manifest: { staging: { version: '1.3.0' } } });
   assert.throws(() => checkAssets(assetInputs(offered)), /offers 1\.3\.0, not 1\.4\.0/);
@@ -404,6 +590,49 @@ test('the environment must run a web application at least as recent as the floor
   assert.throws(() => checkWebapp('0.4', versions('0.4.0')), /not a release version/);
 });
 
+test('the version the environment offers now is read from its manifest', () => {
+  assert.equal(deployedVersion(null), null);
+  assert.equal(deployedVersion(JSON.stringify(manifestOf('staging'))), VERSION);
+  assert.throws(() => deployedVersion('{'), /not JSON/);
+  assert.throws(() => deployedVersion('{"version":"1.4.0-rc.1"}'), /is a prerelease/);
+  assert.throws(() => deployedVersion('{}'), /not a release version/);
+});
+
+test('a release must be signed with a key the shells offered now embed', () => {
+  const deployed = (embedded, environment = 'production') =>
+    JSON.stringify(
+      metadataOf({
+        version: '1.3.0',
+        updaterKeys: {
+          ...metadataOf().updaterKeys,
+          [environment]: { signing: KEY[environment], embedded },
+        },
+      }),
+    );
+  const target = JSON.stringify(manifestOf('production'));
+  assert.equal(checkKeys('production', target, deployed([KEY.production])), KEY.production);
+  // The release offered now started a rotation: its shells embed the next key only, so a release
+  // still signed with the current key would be refused by every one of them.
+  assert.throws(
+    () => checkKeys('production', target, deployed([KEY.next])),
+    /signed with key 99aabbccddeeff00, but the shells of 1\.3\.0, which production offers now, embed only \[0102030405060708\]/,
+  );
+  // After the rotation, releases signed with the next key are installed.
+  const rotated = JSON.stringify(manifestOf('production', {}, KEY.next));
+  assert.equal(checkKeys('production', rotated, deployed([KEY.next])), KEY.next);
+  // Each environment has its own keys.
+  assert.throws(
+    () => checkKeys('staging', target, deployed([KEY.production])),
+    /embed only \[1122334455667788\]/,
+  );
+  assert.throws(() => checkKeys('preview', target, deployed([KEY.production])), /environment/);
+  assert.throws(() => checkKeys('production', target, '{'), /not JSON/);
+  assert.throws(
+    () => checkKeys('production', target, JSON.stringify({ version: '1.3.0' })),
+    /names no commit/,
+  );
+});
+
 test('the command line prints the results and fails with a workflow error', () => {
   const run = (...args) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
 
@@ -417,35 +646,70 @@ test('the command line prints the results and fails with a workflow error', () =
   const dir = join(root, 'release');
   mkdirSync(dir, { recursive: true });
   const complete = release();
-  for (const name of ['SHA256SUMS', 'update-staging.json'])
+  for (const name of ['SHA256SUMS', METADATA, 'update-staging.json']) {
     writeFileSync(join(dir, name), complete.files[name]);
-  writeFileSync(join(root, 'assets.jsonl'), complete.assets);
-  result = run('assets', VERSION, 'staging', REPOSITORY, join(root, 'assets.jsonl'), dir);
+  }
+  const assetsFile = join(root, 'assets.jsonl');
+  const packageFile = join(root, 'package.json');
+  writeFileSync(assetsFile, complete.assets);
+  writeFileSync(packageFile, PACKAGE);
+  const args = [VERSION, 'staging', REPOSITORY, COMMIT, assetsFile, dir, packageFile];
+  result = run('assets', ...args);
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, `${sha256(complete.files['update-staging.json'])}\n`);
-  result = run('assets', VERSION, '../staging', REPOSITORY, join(root, 'assets.jsonl'), dir);
+  const lines = [
+    `commit=${COMMIT}`,
+    'floor=0.4.0',
+    `sums=${sha256(complete.files.SHA256SUMS)}`,
+    `manifest=${sha256(complete.files['update-staging.json'])}`,
+    `metadata=${sha256(complete.files[METADATA])}`,
+  ];
+  assert.equal(result.stdout, `${lines.join('\n')}\n`);
+  result = run('assets', ...args, lines[0], lines[2], lines[3], lines[4]);
+  assert.equal(result.status, 0, result.stderr);
+  result = run('assets', ...args, `sums=${'0'.repeat(64)}`);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /^::error::sums of v1\.4\.0 changed since the check/);
+  result = run('assets', ...args, 'floor=0.4.0');
+  assert.match(result.stderr, /name=<hex>/);
+  result = run('assets', VERSION, '../staging', REPOSITORY, COMMIT, assetsFile, dir, packageFile);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /not an environment/);
 
-  writeFileSync(
-    join(root, 'release.json'),
-    JSON.stringify({
-      id: 7,
-      tag_name: 'v1.4.0',
-      draft: false,
-      prerelease: false,
-      target_commitish: 'main',
-    }),
-  );
+  result = run('asset-id', assetsFile, METADATA);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^\d+\n$/);
+  result = run('asset-id', assetsFile, 'absent.json');
+  assert.equal(result.status, 1);
+
+  const published = { id: 7, tag_name: 'v1.4.0', draft: false, prerelease: false, immutable: true };
+  writeFileSync(join(root, 'release.json'), JSON.stringify(published));
   result = run('release', VERSION, COMMIT, join(root, 'release.json'));
   assert.equal(result.stdout, '7\n');
+  writeFileSync(join(root, 'release.json'), JSON.stringify({ ...published, immutable: false }));
+  result = run('release', VERSION, COMMIT, join(root, 'release.json'));
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /not an immutable release/);
 
-  writeFileSync(
-    join(root, 'package.json'),
-    JSON.stringify({ cadenway: { 'requires-webapp': '0.4.0' } }),
+  result = run('deployed', join(root, 'absent.json'));
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, '');
+  result = run('deployed', join(dir, 'update-staging.json'));
+  assert.equal(result.stdout, `${VERSION}\n`);
+
+  result = run('keys', 'staging', join(dir, 'update-staging.json'), join(dir, METADATA));
+  assert.equal(result.status, 0, result.stderr);
+  const rotated = JSON.stringify(
+    metadataOf({
+      updaterKeys: {
+        ...metadataOf().updaterKeys,
+        staging: { signing: KEY.staging, embedded: [KEY.next] },
+      },
+    }),
   );
-  result = run('floor', join(root, 'package.json'));
-  assert.equal(result.stdout, '0.4.0\n');
+  writeFileSync(join(root, 'deployed.json'), rotated);
+  result = run('keys', 'staging', join(dir, 'update-staging.json'), join(root, 'deployed.json'));
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /^::error::the packages are signed with key 1122334455667788/);
 
   writeFileSync(join(root, 'versions.env'), 'WEBAPP_VERSION=0.3.0\n');
   result = run('webapp', '0.4.0', join(root, 'versions.env'));
