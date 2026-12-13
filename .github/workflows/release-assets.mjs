@@ -19,6 +19,11 @@
 //     Writes update-<environment>.json, the updater manifest the Deploy workflow copies into
 //     cadenway-ops, after verifying each updater signature of the environment against its
 //     current key (TAURI_UPDATER_PUBKEY_<ENV>) and that it names the version.
+//   node release-assets.mjs metadata <dir> <version> <commit> <package.json>
+//     Writes release-metadata.json: the version, the built commit, the oldest web application the
+//     release works with (`cadenway.requires-webapp`) and, per environment, the ID of the updater
+//     key that signs its packages and of the key its shells embed (TAURI_UPDATER_PUBKEY_<ENV>,
+//     TAURI_UPDATER_NEXT_PUBKEY_<ENV>). The Deploy workflow reads it.
 //   node release-assets.mjs checksums <dir>
 //     Writes SHA256SUMS over every asset, in the format of `sha256sum --check`.
 //   node release-assets.mjs check <dir> <version>
@@ -86,6 +91,9 @@ export const PLATFORMS = {
 };
 
 const VERSION = /^\d+\.\d+\.\d+$/;
+
+/** The release's own description, for the Deploy workflow. */
+export const METADATA = 'release-metadata.json';
 
 /** Microsoft's RFC 3161 time-stamping service for Artifact Signing. */
 export const TIMESTAMP_URL = 'http://timestamp.acs.microsoft.com';
@@ -282,8 +290,8 @@ export function buildAssets(environment, version, platform) {
 }
 
 /**
- * Every asset of a complete release, sorted: the builds, the updater manifests, the checksums and
- * their signature.
+ * Every asset of a complete release, sorted: the builds, the updater manifests, the release
+ * metadata, the checksums and their signature.
  *
  * @param {string} version
  * @returns {string[]}
@@ -293,7 +301,45 @@ export function releaseAssets(version) {
     ...Object.keys(PLATFORMS).flatMap((platform) => buildAssets(environment, version, platform)),
     `update-${environment}.json`,
   ]);
-  return [...names, 'SHA256SUMS', 'SHA256SUMS.asc'].sort();
+  return [...names, METADATA, 'SHA256SUMS', 'SHA256SUMS.asc'].sort();
+}
+
+/**
+ * The release metadata the Deploy workflow binds a deploy to: the version, the commit its builds
+ * checked out, the oldest web application it works with, and per environment the ID (the 8 bytes
+ * of the minisign key ID, in hexadecimal, as they appear in a key and its signatures) of the
+ * updater key that signs its packages and of the one key its shells embed (the next key during a
+ * rotation, otherwise the same).
+ *
+ * @param {{ version: string, commit: string, packageJson: Record<string, any>, keys: ReturnType<typeof updaterKeys> }} inputs
+ * @returns {object}
+ */
+export function releaseMetadata({ version, commit, packageJson, keys }) {
+  releaseVersion(version);
+  if (!/^[0-9a-f]{40}$/.test(commit ?? '')) throw new Error('the released commit is not a SHA');
+  if (packageJson?.version !== version) {
+    throw new Error(`package.json is not version ${version}`);
+  }
+  const requiresWebapp = packageJson?.cadenway?.['requires-webapp'];
+  if (
+    typeof requiresWebapp !== 'string' ||
+    !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(requiresWebapp)
+  ) {
+    throw new Error('cadenway.requires-webapp of package.json is not a release version');
+  }
+  const updater = Object.fromEntries(
+    ENVIRONMENTS.map((environment) => {
+      const own = keys[environment];
+      return [
+        environment,
+        {
+          signing: own.current.id.toString('hex'),
+          embedded: [(own.next ?? own.current).id.toString('hex')],
+        },
+      ];
+    }),
+  );
+  return { version, commit, requiresWebapp, updaterKeys: updater };
 }
 
 /**
@@ -632,6 +678,20 @@ function main([command, ...args]) {
       console.log(`update-${environment}.json: ${version}, signatures verified`);
       break;
     }
+    case 'metadata': {
+      const [dir, version, commit, packageFile] = args;
+      const metadata = releaseMetadata({
+        version,
+        commit,
+        packageJson: readJson(packageFile),
+        keys: updaterKeys(process.env),
+      });
+      writeFileSync(join(dir, METADATA), `${JSON.stringify(metadata, null, 2)}\n`);
+      console.log(
+        `${METADATA}: ${version} at ${commit}, needs cadenway-webapp ${metadata.requiresWebapp}`,
+      );
+      break;
+    }
     case 'checksums': {
       const [dir] = args;
       writeFileSync(join(dir, 'SHA256SUMS'), checksums(dir));
@@ -664,7 +724,7 @@ function main([command, ...args]) {
     }
     default:
       throw new Error(
-        'usage: release-assets.mjs check-keys|config|signing-metadata|collect|manifest|checksums|check|digests|verify-digests|check-digests ...',
+        'usage: release-assets.mjs check-keys|config|signing-metadata|collect|manifest|metadata|checksums|check|digests|verify-digests|check-digests ...',
       );
   }
 }

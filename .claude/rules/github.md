@@ -18,6 +18,8 @@ paths:
   use with `id-token: write`) in `release-windows-signing`; it reaches a step only through `env:`.
   A workflow never prints or uploads it.
 - A workflow that writes to another repository (offering a version through `cadenway-ops`) uses the
-  organization GitHub App token inside a protected environment, never a personal token.
+  organization GitHub App token inside a protected environment, never a personal token: Deploy
+  (`deploy.yml`, run by hand only) reads `CADENWAY_DEPLOY_KEY` in `staging` and `production`, and
+  deploys only immutable releases, bound to their `release-metadata.json`.
 - Keep the code of conduct, security policy and issue and PR templates aligned by submitting
   changes through each affected repository's own PR.

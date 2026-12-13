@@ -6,10 +6,10 @@ name: Release
 # production shells for macOS (Apple silicon and Intel), Windows and Linux from the released
 # commit, signs them (Apple Developer ID with notarization, Azure Artifact Signing, each
 # environment's updater key), verifies every updater signature, writes the updater manifest of each
-# environment, SHA256SUMS and its GPG signature, attests their provenance, uploads exactly those
-# bytes and publishes the release only once every job succeeded: a release is complete or stays a
-# draft. A release offers nothing to installed applications: the Deploy workflow writes a released
-# version into cadenway-ops, by hand. See docs/release.md.
+# environment, the release metadata, SHA256SUMS and its GPG signature, attests their provenance,
+# uploads exactly those bytes and publishes the release only once every job succeeded: a release is
+# complete or stays a draft. A release offers nothing to installed applications: the Deploy workflow
+# writes a released version into cadenway-ops, by hand. See docs/release.md.
 #
 # Secrets live in two environments that only main may use: `release`, and
 # `release-windows-signing`, the only one whose jobs may obtain the Azure token that signs. When a
@@ -577,8 +577,10 @@ jobs:
           merge-multiple: true
       # Every updater signature verified against its environment's key, then the manifest of each
       # environment, which the Deploy workflow copies into cadenway-ops; its URLs are this
-      # release's assets.
-      - name: Verify the updater signatures and write the manifests
+      # release's assets; then release-metadata.json, which binds a deploy to this build: the
+      # commit checked out (the builds' too), `cadenway.requires-webapp` and the updater key IDs
+      # each environment signs with and embeds.
+      - name: Verify the updater signatures and write the manifests and metadata
         env:
           TAURI_UPDATER_PUBKEY_STAGING: ${{ vars.TAURI_UPDATER_PUBKEY_STAGING }}
           TAURI_UPDATER_PUBKEY_PRODUCTION: ${{ vars.TAURI_UPDATER_PUBKEY_PRODUCTION }}
@@ -592,6 +594,8 @@ jobs:
             node .github/workflows/release-assets.mjs manifest "$assets" "$environment" "$VERSION" \
               "https://github.com/$REPOSITORY/releases/download/$TAG/" "$date"
           done
+          node .github/workflows/release-assets.mjs metadata "$assets" "$VERSION" \
+            "$(git rev-parse HEAD)" package.json
           node .github/workflows/release-assets.mjs checksums "$assets"
       # The release key goes into a keyring made for this step and removed with it.
       - name: Sign SHA256SUMS
@@ -782,3 +786,9 @@ jobs:
           gh api --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
             -F draft=false -f make_latest=true >/dev/null
           echo "Published $TAG."
+          # With immutable releases on, publication locks the tag and the assets; Deploy refuses a
+          # release without it, so say so now rather than at the first deploy.
+          [[ $(gh api "repos/$REPOSITORY/releases/$RELEASE_ID" --jq .immutable) == true ]] || {
+            echo "::error::$TAG was published mutable: enable immutable releases, then release again; Deploy refuses it"
+            exit 1
+          }

@@ -70,7 +70,7 @@ src-tauri/
 - The web application owns the bridge contract (`DesktopBridge`, `src/app/core/desktop`);
   `bridge/` implements it and grows by additions only, each method with its own capability name.
 - Release, signing and the update manifest follow the plan and [docs/release.md](docs/release.md):
-  `release.yml` builds, signs and publishes each release, with `update-<env>.json` among its
+  `release.yml` builds, signs and publishes each release, with `update-<env>.json` and `release-metadata.json` among its
   assets; the Deploy workflow of this repository writes it to
   `environments/<env>/desktop/update.json` in cadenway-ops, which serves it. Only the release
   builds have an updater; `package.json` declares `cadenway.requires-webapp`, the oldest web
@@ -97,7 +97,7 @@ src-tauri/
 
 Use the `github.md` rule for this checkout's [GitHub homepage](.github/README.md), community
 files, templates, owners and workflows. Cadenway has no organization `.github` repository.
-Keep complete CI and release workflows here, without reusable workflows from siblings.
+Keep complete CI, release and deploy workflows here, without reusable workflows from siblings.
 Keep Renovate local without a shared preset. Apply common changes through a PR in each affected
 repository.
 
@@ -135,6 +135,8 @@ and preserve existing changes.
 - Never push to `main`, merge into it locally, create or push Git tags, or bump a version by hand.
 - Never run a registry publish (`npm publish`, `pnpm publish`, `cargo publish`): releases are built
   by CI.
+- Never start the Deploy workflow (`gh workflow run deploy.yml`) nor approve a deployment: a
+  deploy is a person's decision, made in Actions.
 - Never force-push, and never amend or rebase commits that are already pushed.
 - Never bypass the Git hooks (`--no-verify`, `core.hooksPath` overrides, `ALLOW_MAIN_PUSH=1`,
   `CW_SKIP_PUSH_CHECKS=1`).

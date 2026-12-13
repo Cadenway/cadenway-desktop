@@ -81,9 +81,11 @@ The checks run in CI on every pull request; report in the pull request the ones 
 release-please opens a release pull request from the commits; merging it tags the version and
 creates the GitHub release as a draft, which the release workflow fills with the signed installers,
 the updater manifests, `SHA256SUMS` and its signature, then publishes once every build succeeded
-([release](../docs/release.md)). The Deploy workflow that writes `environments/<env>/desktop/update.json`
-into `cadenway-ops` (which offers the version to installed applications) arrives in a later pull
-request. Never tag, publish or push to `main` by hand.
+([release](../docs/release.md)). The Deploy workflow, run by hand from `main` with a released
+version and an environment, writes that release's manifest to
+`environments/<env>/desktop/update.json` in `cadenway-ops`, which offers the version to installed
+applications; an older version rolls back ([deploying](../docs/release.md#deploying-and-rolling-back)).
+Never tag, publish or push to `main` by hand.
 
 ## GitHub files
 

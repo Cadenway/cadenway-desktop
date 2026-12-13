@@ -49,12 +49,13 @@ pnpm test            # cargo test
 pnpm test:fallback   # the offline page
 pnpm test:bridge     # window.cadenwayDesktop
 pnpm test:contract   # window.cadenwayDesktop against the web application's contract
+pnpm test:release    # the release and deploy workflows' scripts
 pnpm tauri build --debug --no-bundle
 ```
 
 ## Contributing
 
-- [Contributing guide](CONTRIBUTING.md): branches, commits, pull requests, releases.
+- [Contributing guide](CONTRIBUTING.md): branches, commits, pull requests, releases and deployment.
 - [Code of conduct](CODE_OF_CONDUCT.md), [security policy](SECURITY.md), [getting help](SUPPORT.md).
 - AI assistants follow [AGENTS.md](../AGENTS.md); Claude Code also reads [CLAUDE.md](../CLAUDE.md) and the
   tooling described in [.claude/README.md](../.claude/README.md).

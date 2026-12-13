@@ -1,0 +1,248 @@
+name: Deploy
+run-name: Deploy ${{ inputs.version }} to ${{ inputs.environment }}
+
+# Deploying is a decision, never a side effect of a release: the release workflow only publishes
+# the installers and the updater manifest of each environment (update-<env>.json). Run this
+# workflow by hand (Actions > Deploy > Run workflow, from main) with a released version and an
+# environment. It copies that release's manifest, byte for byte, into cadenway-ops as
+# environments/<env>/desktop/update.json, which the GitOps agent publishes on
+# https://updates.<domain>/desktop/update.json; nothing reaches a server from here. To roll back,
+# run it again with an older released version: installed applications take the version the feed
+# offers, lower included.
+#
+# The version must be a published, immutable release whose tag names the commit its
+# release-metadata.json was built from, whose assets are exactly those its SHA256SUMS lists (by
+# GitHub's digest of each), and whose SHA256SUMS, metadata and manifest were attested by
+# release.yml on main (deploy-release.sh, deploy-checks.mjs); anything else is refused before an
+# approval is asked, and the release is checked again after it against the digests the check
+# pinned. Before writing, the deploy refuses an environment whose web application (WEBAPP_VERSION
+# in cadenway-ops) is older than the release's `requiresWebapp`, and a release signed with an
+# updater key that the shells of the release the environment offers now do not embed. Required
+# reviewers on the `production` environment approve each production deploy. The deploy app key
+# (CADENWAY_DEPLOY_KEY) is an environment secret of `staging` and `production`, which only `main`
+# may use. See docs/release.md.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Released version to deploy, without the v (1.4.0); an older one rolls back.
+        required: true
+        type: string
+      environment:
+        description: Environment to deploy to.
+        required: true
+        type: choice
+        options: [staging, production]
+
+# Each job states the permissions it needs.
+permissions: {}
+
+jobs:
+  check:
+    name: Check the release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # gh attestation verify reads the release's provenance attestations.
+      attestations: read
+    outputs:
+      commit: ${{ steps.release.outputs.commit }}
+      floor: ${{ steps.release.outputs.floor }}
+      sums: ${{ steps.release.outputs.sums }}
+      manifest: ${{ steps.release.outputs.manifest }}
+      metadata: ${{ steps.release.outputs.metadata }}
+    steps:
+      # The checks come from the workflow's own commit, never from the released tag, so a rollback
+      # to a version that predates them is checked too.
+      - name: Check out the deploy checks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            .github/workflows/deploy-checks.mjs
+            .github/workflows/deploy-release.sh
+          sparse-checkout-cone-mode: false
+          path: checks
+          persist-credentials: false
+      - name: Check the version, release, assets and provenance
+        id: release
+        env:
+          VERSION: ${{ inputs.version }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $GITHUB_REF == refs/heads/main ]] || {
+            echo "::error::run Deploy from main, not $GITHUB_REF"
+            exit 1
+          }
+          # The commit of the tag, the floor and the digests of SHA256SUMS, the metadata and the
+          # manifest, pinned for the deploy job: a release that changes after this check is refused.
+          result=$(bash checks/.github/workflows/deploy-release.sh "$VERSION" "$ENVIRONMENT" \
+            "$RUNNER_TEMP/release")
+          printf '%s\n' "$result" >>"$GITHUB_OUTPUT"
+          printf '%s\n' "$result"
+
+  deploy:
+    name: Deploy to ${{ inputs.environment }}
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Required reviewers on `production` are the production approval.
+    environment: ${{ inputs.environment }}
+    # No GitHub concurrency group, as in the services' Deploy: a group keeps only the newest pending
+    # run, so a slow older request could evict a queued rollback. Requests to one environment are
+    # ordered where they land instead: each write to cadenway-ops records its run number, starts
+    # again from main until its push is the only one, and never lands over a later run of this
+    # repository in that environment (see the write step).
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - name: Check out the deploy checks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            .github/workflows/deploy-checks.mjs
+            .github/workflows/deploy-release.sh
+          sparse-checkout-cone-mode: false
+          path: checks
+          persist-credentials: false
+      # Checked again after the approval, and on a re-run of this job alone, before any token for
+      # cadenway-ops exists: the tag's commit and the digests of SHA256SUMS, the metadata and the
+      # manifest must be the ones the check pinned, and every asset must still match that
+      # SHA256SUMS. Downloads the manifest the write step copies.
+      - name: Check that the release has not changed
+        env:
+          VERSION: ${{ inputs.version }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+          SUMS: ${{ needs.check.outputs.sums }}
+          MANIFEST: ${{ needs.check.outputs.manifest }}
+          METADATA: ${{ needs.check.outputs.metadata }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $GITHUB_REF == refs/heads/main ]] || { echo "::error::run Deploy from main"; exit 1; }
+          [[ $COMMIT =~ ^[0-9a-f]{40}$ && $SUMS =~ ^[0-9a-f]{64}$ && $MANIFEST =~ ^[0-9a-f]{64}$ &&
+            $METADATA =~ ^[0-9a-f]{64}$ ]] || {
+            echo "::error::the check job did not pass"
+            exit 1
+          }
+          bash checks/.github/workflows/deploy-release.sh "$VERSION" "$ENVIRONMENT" \
+            "$RUNNER_TEMP/release" "commit=$COMMIT" "sums=$SUMS" "manifest=$MANIFEST" \
+            "metadata=$METADATA" >/dev/null
+      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        id: app-token
+        with:
+          client-id: ${{ vars.CADENWAY_DEPLOY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CADENWAY_DEPLOY_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: cadenway-ops
+          permission-contents: write
+      - name: Check out cadenway-ops
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/cadenway-ops
+          ref: main
+          path: ops
+          # The whole history: the order of deploys is read from it (Deploy-Run trailers).
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+          # The write step passes the token to its fetches and its push only.
+          persist-credentials: false
+      - name: Write the update manifest
+        env:
+          VERSION: ${{ inputs.version }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          MANIFEST: ${{ needs.check.outputs.manifest }}
+          FLOOR: ${{ needs.check.outputs.floor }}
+          REPOSITORY: ${{ github.event.repository.name }}
+          TOKEN: ${{ steps.app-token.outputs.token }}
+          # Reads the release the environment offers now (deploy-release.sh), not cadenway-ops.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          checks=$PWD/checks/.github/workflows/deploy-checks.mjs
+          release=$PWD/checks/.github/workflows/deploy-release.sh
+          # The cadenway-ops folder of the environment: staging or prod.
+          folder=$(node "$checks" inputs "$VERSION" "$ENVIRONMENT")
+          [[ $MANIFEST =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the check job did not pass"; exit 1; }
+          manifest=$RUNNER_TEMP/release/files/update-$ENVIRONMENT.json
+          [[ $(sha256sum "$manifest" | cut -d' ' -f1) == "$MANIFEST" ]] || {
+            echo "::error::the manifest about to be written is not the one checked"
+            exit 1
+          }
+          service=${REPOSITORY#cadenway-}
+          target=environments/$folder/desktop/update.json
+          # The token reaches git through its environment, for the fetches and the push only; it is
+          # never written into the checkout's configuration.
+          basic=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          remote() {
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic" git "$@"
+          }
+          cd ops
+          git config user.name 'cadenway-deploy[bot]'
+          git config user.email '355911880+cadenway-deploy[bot]@users.noreply.github.com'
+
+          # Another repository may push in between: start again from the new main, never rebase.
+          for attempt in 1 2 3 4 5; do
+            remote fetch --quiet origin main
+            git reset --quiet --hard origin/main
+            # Ordered at the write itself: a run never lands over a later run of this repository in
+            # this environment (a rollback included), whatever the order of their checks and
+            # approvals.
+            latest=$(git log --format=%B |
+              awk -v repository="$REPOSITORY" -v environment="$folder" '
+                $1 == "Deploy-Run:" && $2 == repository && $3 == environment && !n { n = $4 }
+                END { print n + 0 }')
+            if ((latest > GITHUB_RUN_NUMBER)); then
+              echo "::error::Deploy run $latest of $REPOSITORY already wrote $folder; this earlier request does not"
+              exit 1
+            fi
+            # The web application the environment runs must be one this release works with,
+            # checked on the snapshot about to be committed, after each fetch, and never retried.
+            node "$checks" webapp "$FLOOR" "environments/$folder/versions.env" || exit 1
+            # A retry of a run that already landed changes nothing.
+            if ((latest == GITHUB_RUN_NUMBER)) && cmp --silent "$manifest" "$target"; then
+              echo "run $GITHUB_RUN_NUMBER already wrote $service $VERSION to $folder; nothing to do"
+              exit 0
+            fi
+            # The shells of the release the environment offers now must embed the key that signed
+            # this one, or they would refuse it (a rollback across an updater key rotation).
+            current=$(node "$checks" deployed "$target")
+            if [[ -z $current ]]; then
+              echo "::notice::$folder offers no desktop version yet; no updater key to match"
+            elif [[ $current == "$VERSION" ]]; then
+              echo "$folder already offers $service $VERSION; its shells have nothing to install"
+            else
+              deployed=$RUNNER_TEMP/deployed/$current
+              # Verified like the release to deploy, once per version.
+              [[ -f $deployed/checked ]] || {
+                bash "$release" "$current" "$ENVIRONMENT" "$deployed" >/dev/null
+                touch "$deployed/checked"
+              }
+              node "$checks" keys "$ENVIRONMENT" "$manifest" \
+                "$deployed/files/release-metadata.json" || exit 1
+            fi
+            mkdir -p "environments/$folder/desktop"
+            cp "$manifest" "$target"
+            git add -- "$target"
+            # Even when the environment already offers this version, the commit records the run, so
+            # no earlier request lands after it.
+            git diff --cached --quiet && echo "$folder already offers $service $VERSION; recording the run"
+            git commit --quiet --allow-empty -m "chore(deploy): $service $VERSION to $folder" \
+              -m "Deploy-Run: $REPOSITORY $folder $GITHUB_RUN_NUMBER"
+            if remote push --quiet origin HEAD:main; then
+              echo "$folder offers $service $VERSION"
+              exit 0
+            fi
+            echo "push attempt $attempt rejected; starting again from main"
+            sleep $((attempt * 3))
+          done
+          echo "::error::cadenway-ops main kept moving; deploy $service $VERSION again"
+          exit 1
