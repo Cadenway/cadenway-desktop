@@ -1,8 +1,10 @@
-# What the web application's page may call: the three commands behind window.cadenwayDesktop, and
+# What the web application's page may call: the seven commands behind window.cadenwayDesktop, and
 # nothing else. Only capabilities/remote-app*.json grant this set, to the build's application
-# origin; src-tauri/src/bridge.rs checks the calling window and origin again.
+# origin; src-tauri/src/bridge.rs checks the token, the calling window and origin, and every
+# argument again. No plugin permission is in it: notifications, the badge, the tray, the login
+# item, the global shortcut and the settings store are driven from Rust.
 
 [[set]]
 identifier = "bridge"
-description = "The commands of the window.cadenwayDesktop bridge: start a sign-in through the browser, take its verifier once, open an https or mailto address outside."
-permissions = ["allow-begin-sign-in", "allow-take-verifier", "allow-open-external"]
+description = "The commands of the window.cadenwayDesktop bridge: start a sign-in through the browser, take its verifier once, open an https or mailto address outside, show a notification, set the icon's unread count, read and change the desktop settings."
+permissions = ["allow-begin-sign-in", "allow-take-verifier", "allow-open-external", "allow-notify", "allow-set-badge", "allow-get-preferences", "allow-set-preferences"]

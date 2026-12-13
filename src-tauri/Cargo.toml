@@ -26,13 +26,29 @@ serde_json = "1.0.145"
 sha2 = "0.11.3"
 # Constant-time comparison of the handoff state; already in the tree through rustls.
 subtle = "2.6.1"
-tauri = { version = "2.13.0", features = [] }
+# `tray-icon`: the system tray icon and its menu. Its images are the bundled window icon and the
+# badge overlay, drawn as raw RGBA, so no image decoder is enabled.
+tauri = { version = "2.13.0", features = ["tray-icon"] }
+# The plugins below are driven from Rust only: no capability grants any of their permissions.
+tauri-plugin-autostart = "2.7.0"
 tauri-plugin-deep-link = "2.6.3"
+tauri-plugin-global-shortcut = "2.4.1"
+tauri-plugin-notification = "2.8.1"
 tauri-plugin-opener = "2.7.3"
 # `deep-link` hands the link of a second launch (Windows, Linux) to the running instance.
 tauri-plugin-single-instance = { version = "2.5.5", features = ["deep-link"] }
+tauri-plugin-store = "2.5.1"
 tauri-plugin-window-state = "2.5.1"
 url = "2.5.9"
+
+# The system's language for the tray menu (src/locale.rs), through the system's own safe API: the
+# bindings Tauri already builds on, with only the classes that read it. Linux reads the locale
+# variables of the environment.
+[target."cfg(windows)".dependencies]
+windows = { version = "0.62.2", features = ["System_UserProfile", "Foundation_Collections"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSLocale", "NSArray", "NSString"] }
 
 [lints.rust]
 unsafe_code = "forbid"

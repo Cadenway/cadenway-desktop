@@ -21,6 +21,10 @@
 //!   shows the offline page is kept ([`StartPage`]) and opened once the application loads, even
 //!   when the offline page is connecting at that very moment ([`route_open`], [`pending_after_load`]).
 //!
+//! A click on a notification and the tray's Inbox and Preferences open pages the same way, by a
+//! path below the locale segment ([`open_in_locale`]): in the locale the window shows (`/en/`,
+//! `/fr/`), English when it shows no page of the application.
+//!
 //! Anything else, any extra parameter, a repeated one or another scheme, is ignored. Any program
 //! of the computer can send these links, so nothing in them is trusted beyond these checks.
 
@@ -47,6 +51,12 @@ const COMPLETE_PATH: &str = "/auth/desktop/complete";
 
 /// Longest path an `open` link may ask for, in bytes: far above any page of the application.
 const MAX_OPEN_PATH_LENGTH: usize = 2_048;
+
+/// The locales the web application is built for, each served below its own segment.
+const LOCALES: [&str; 2] = ["en", "fr"];
+
+/// The locale of a page opened while the window shows no page of the application.
+const DEFAULT_LOCALE: &str = "en";
 
 /// The deep-link scheme of this build.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,10 +324,48 @@ fn complete_sign_in<R: Runtime>(app: &AppHandle<R>, target: &AppTarget, code: &s
 
 /// Shows a page of the application, or keeps it for when the offline page connects.
 fn open<R: Runtime>(app: &AppHandle<R>, target: &AppTarget, path: &str) {
+    if let Some(url) = open_url(target, path) {
+        show_page(app, url);
+    }
+}
+
+/// Shows a page of the application given by its path below the locale segment, in the locale the
+/// window shows: a notification's or the tray's. A path an `open` link could not carry only
+/// brings the window forward.
+pub fn open_in_locale<R: Runtime>(app: &AppHandle<R>, path: &str) {
+    let Some(target) = app.try_state::<AppTarget>() else { return };
+    let current = app.get_webview_window(crate::MAIN_WINDOW).and_then(|window| window.url().ok());
+    match localized_url(&target, locale_of(current.as_ref(), &target), path) {
+        Some(url) => show_page(app, url),
+        None => crate::focus_main_window(app),
+    }
+}
+
+/// The locale segment of the page the window shows: its first segment when it is one of the
+/// web application's locales on the application's origin, [`DEFAULT_LOCALE`] otherwise (the
+/// offline page, another site).
+pub fn locale_of(current: Option<&Url>, target: &AppTarget) -> &'static str {
+    let segment = current
+        .filter(|url| url.scheme() == target.url().scheme() && target.is_same_origin(url))
+        .and_then(|url| url.path_segments()?.next().map(str::to_owned));
+    LOCALES.into_iter().find(|locale| segment.as_deref() == Some(*locale)).unwrap_or(DEFAULT_LOCALE)
+}
+
+/// The page of a path below a locale segment, with the checks of an `open` link's path.
+pub fn localized_url(target: &AppTarget, locale: &str, path: &str) -> Option<Url> {
+    if !is_open_path(path) || !LOCALES.contains(&locale) {
+        return None;
+    }
+    let url = target.url().join(&format!("/{locale}{path}")).ok()?;
+    (target.is_same_origin(&url) && !has_credentials(&url)).then_some(url)
+}
+
+/// Shows a checked page of the application, or keeps it for when the offline page connects;
+/// nothing while a sign-in waits for its completion page.
+fn show_page<R: Runtime>(app: &AppHandle<R>, url: Url) {
     if app.try_state::<Handoff>().is_some_and(|handoff| handoff.is_redeeming()) {
         return;
     }
-    let Some(url) = open_url(target, path) else { return };
     let Some(start) = app.try_state::<StartPage>() else { return };
     if let Some(window) = app.get_webview_window(crate::MAIN_WINDOW) {
         let shows_local_page = || window.url().is_ok_and(|current| is_local_page(&current));
@@ -598,6 +646,47 @@ mod tests {
         start.set(second.clone());
         start.restore(first);
         assert_eq!(start.take(), Some(second));
+    }
+
+    #[test]
+    fn reads_the_locale_the_window_shows() {
+        let locale = |value: &str| locale_of(Some(&page(value)), &target());
+        assert_eq!(locale("https://app.staging.cadenway.com/fr/atelier-nord"), "fr");
+        assert_eq!(locale("https://app.staging.cadenway.com/en/"), "en");
+        assert_eq!(locale("https://app.staging.cadenway.com/fr"), "fr");
+        // Anything but a locale of the application on its origin reads as the default.
+        for value in [
+            "https://app.staging.cadenway.com/",
+            "https://app.staging.cadenway.com/de/atelier-nord",
+            "https://app.staging.cadenway.com/french/",
+            "https://app.staging.cadenway.com/FR/",
+            "https://app.cadenway.com/fr/",
+            "http://app.staging.cadenway.com/fr/",
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/fr/index.html",
+        ] {
+            assert_eq!(locale(value), "en", "{value}");
+        }
+        assert_eq!(locale_of(None, &target()), "en");
+    }
+
+    #[test]
+    fn opens_a_path_below_the_locale_segment() {
+        let url = localized_url(&target(), "fr", "/atelier-nord?task=CAD-482").unwrap();
+        assert_eq!(url.as_str(), "https://app.staging.cadenway.com/fr/atelier-nord?task=CAD-482");
+        let url = localized_url(&target(), "en", "/home").unwrap();
+        assert_eq!(url.as_str(), "https://app.staging.cadenway.com/en/home");
+        let url = localized_url(&target(), "en", "/").unwrap();
+        assert_eq!(url.as_str(), "https://app.staging.cadenway.com/en/");
+        // The checks of an `open` path, and the application's locales only.
+        for path in ["", "home", "//evil.example/", "/a\\b", "/a b", "/a\nb", "/a//b"] {
+            assert_eq!(localized_url(&target(), "en", path), None, "{path:?}");
+        }
+        assert_eq!(localized_url(&target(), "de", "/home"), None);
+        assert_eq!(localized_url(&target(), "", "/home"), None);
+        // Dot segments resolve inside the application's origin and stay there.
+        let url = localized_url(&target(), "en", "/../../fr/home").unwrap();
+        assert_eq!(url.as_str(), "https://app.staging.cadenway.com/fr/home");
     }
 
     #[test]

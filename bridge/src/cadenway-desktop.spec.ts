@@ -23,7 +23,23 @@ interface Bridge {
   readonly beginSignIn: () => Promise<unknown>;
   readonly takeVerifier: () => Promise<unknown>;
   readonly openExternal: (url: unknown) => Promise<unknown>;
+  readonly notify: (notification: unknown) => Promise<unknown>;
+  readonly setBadge: (count: unknown) => Promise<unknown>;
+  readonly getPreferences: () => Promise<unknown>;
+  readonly setPreferences: (patch: unknown) => Promise<unknown>;
 }
+
+const METHODS = [
+  'beginSignIn',
+  'takeVerifier',
+  'openExternal',
+  'notify',
+  'setBadge',
+  'getPreferences',
+  'setPreferences',
+] as const;
+
+const SETTINGS = { notifications: true, badge: false, closeToTray: true };
 
 const CHALLENGE = 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM';
 const VERIFIER = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
@@ -55,9 +71,17 @@ test('defines a frozen bridge with the version and the capabilities of this shel
   assert.equal(bridge.version, VERSION);
   assert.deepEqual(
     [...bridge.capabilities],
-    ['auth.begin-sign-in', 'auth.take-verifier', 'shell.open-external'],
+    [
+      'auth.begin-sign-in',
+      'auth.take-verifier',
+      'shell.open-external',
+      'notify.show',
+      'badge.set',
+      'preferences.read',
+      'preferences.write',
+    ],
   );
-  for (const method of ['beginSignIn', 'takeVerifier', 'openExternal'] as const) {
+  for (const method of METHODS) {
     assert.equal(typeof bridge[method], 'function', method);
   }
   assert.ok(Object.isFrozen(bridge));
@@ -173,6 +197,91 @@ test('openExternal refuses what is not a string without calling the shell', asyn
   assert.equal(page.calls.length, 0);
 });
 
+test('notify hands the shell the three fields of the notification, and only them', async () => {
+  const page = await loadPage({
+    respond: answering({ notify: [undefined, new Error('refused')] }),
+  });
+  const bridge = bridgeOf(page);
+  const notification = { title: 'Mention', body: 'In CAD-482', path: '/atelier-nord' };
+  assert.equal(await bridge.notify({ ...notification, icon: 'https://evil.example/' }), undefined);
+  await assert.rejects(bridge.notify(notification));
+  assert.deepEqual(page.calls, [
+    { command: 'notify', args: { ...notification, token: TOKEN } },
+    { command: 'notify', args: { ...notification, token: TOKEN } },
+  ]);
+});
+
+test('notify refuses what is not a notification of strings without calling the shell', async () => {
+  const page = await loadPage();
+  const bridge = bridgeOf(page);
+  for (const value of [
+    undefined,
+    null,
+    'Mention',
+    { title: 'Mention', body: 'Body' },
+    { title: 42, body: '', path: '/a' },
+    { title: 'Mention', body: null, path: '/a' },
+  ]) {
+    await assert.rejects(bridge.notify(value), { name: 'TypeError' }, JSON.stringify(value));
+  }
+  assert.equal(page.calls.length, 0);
+});
+
+test('setBadge hands the shell a number and refuses anything else', async () => {
+  const page = await loadPage({ respond: answering({ set_badge: [undefined, new Error('x')] }) });
+  const bridge = bridgeOf(page);
+  assert.equal(await bridge.setBadge(3), undefined);
+  await assert.rejects(bridge.setBadge(-1));
+  for (const value of ['3', null, undefined, { valueOf: () => 3 }]) {
+    await assert.rejects(bridge.setBadge(value), { name: 'TypeError' });
+  }
+  assert.deepEqual(page.calls, [
+    { command: 'set_badge', args: { count: 3, token: TOKEN } },
+    { command: 'set_badge', args: { count: -1, token: TOKEN } },
+  ]);
+});
+
+test('getPreferences answers a frozen copy of the settings the shell gives', async () => {
+  const page = await loadPage({
+    respond: answering({
+      get_preferences: [
+        { ...SETTINGS, launchAtLogin: false, extra: 1 },
+        { ...SETTINGS, globalShortcut: 'on' },
+        { notifications: true, badge: true },
+        null,
+        new Error('forbidden'),
+      ],
+    }),
+  });
+  const bridge = bridgeOf(page);
+  const settings = await bridge.getPreferences();
+  assert.deepEqual({ ...(settings as object) }, { ...SETTINGS, launchAtLogin: false });
+  assert.ok(Object.isFrozen(settings));
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    await assert.rejects(bridge.getPreferences(), `answer ${attempt}`);
+  }
+  assert.deepEqual(page.calls[0], { command: 'get_preferences', args: { token: TOKEN } });
+});
+
+test('setPreferences hands the shell a plain copy of the change', async () => {
+  const page = await loadPage({
+    respond: answering({ set_preferences: [{ ...SETTINGS, globalShortcut: true }, null] }),
+  });
+  const bridge = bridgeOf(page);
+  const change = Object.create({ inherited: true }) as Record<string, unknown>;
+  change['globalShortcut'] = true;
+  const settings = await bridge.setPreferences(change);
+  assert.deepEqual({ ...(settings as object) }, { ...SETTINGS, globalShortcut: true });
+  await assert.rejects(bridge.setPreferences({ badge: true }), 'a malformed answer');
+  for (const value of [undefined, null, true, 'badge', ['badge']]) {
+    await assert.rejects(bridge.setPreferences(value), { name: 'TypeError' });
+  }
+  assert.deepEqual(page.calls, [
+    { command: 'set_preferences', args: { patch: { globalShortcut: true }, token: TOKEN } },
+    { command: 'set_preferences', args: { patch: { badge: true }, token: TOKEN } },
+  ]);
+});
+
 test('keeps the invoke it captured when the page replaces it later', async () => {
   const page = await loadPage({ respond: answering({ take_verifier: [VERIFIER] }) });
   const replaced: string[] = [];
@@ -198,8 +307,8 @@ test('keeps the launch token in its closure, out of reach of the page', async ()
   );
   assert.ok(!reachable.includes(TOKEN), 'no global holds the token');
   assert.ok(!JSON.stringify(bridge).includes(TOKEN), 'the bridge does not expose it');
-  for (const method of [bridge.beginSignIn, bridge.takeVerifier, bridge.openExternal]) {
-    assert.ok(!String(method).includes(TOKEN), 'the source of a method does not hold it');
+  for (const method of METHODS) {
+    assert.ok(!String(bridge[method]).includes(TOKEN), 'the source of a method does not hold it');
   }
   // A later script that hooks the call machinery sees nothing of the bridge's calls.
   page.run(`
@@ -225,7 +334,15 @@ test('the compiled script holds one configuration placeholder', async () => {
 test('calls only commands the shell declares, registers and grants to the remote page', async () => {
   const script = await readFile(SCRIPT_URL, 'utf8');
   const commands = [...script.matchAll(/\bcall\('(\w+)'/g)].map(([, name]) => name ?? '');
-  assert.deepEqual(commands.sort(), ['begin_sign_in', 'open_external', 'take_verifier']);
+  assert.deepEqual(commands.sort(), [
+    'begin_sign_in',
+    'get_preferences',
+    'notify',
+    'open_external',
+    'set_badge',
+    'set_preferences',
+    'take_verifier',
+  ]);
   const build = await readRepository('src-tauri/build.rs');
   const lib = await readRepository('src-tauri/src/lib.rs');
   const permissions = await readRepository('src-tauri/permissions/bridge.toml');

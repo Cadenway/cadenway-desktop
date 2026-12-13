@@ -21,6 +21,12 @@ side-by-side staging and production builds.
 | PKCE attempt of the sign-in | `src-tauri/src/handoff.rs` |
 | Links of the build's scheme | `src-tauri/src/deeplink.rs` |
 | `window.cadenwayDesktop`: init script, commands | `bridge/src/`, `src-tauri/src/bridge.rs` |
+| Notifications and their clicks | `src-tauri/src/notification.rs` |
+| Unread count on the icon, Windows overlay | `src-tauri/src/badge.rs` |
+| Desktop settings, login item | `src-tauri/src/preferences.rs` |
+| Global shortcut | `src-tauri/src/shortcut.rs` |
+| Tray icon and menu, its labels | `src-tauri/src/tray.rs`, `src-tauri/src/locale.rs`, `src-tauri/locale/` |
+| Arguments both sides check alike | `bridge/contract/desktop-arguments.json`, `bridge/contract/external-urls.json` |
 | What a page may call | `src-tauri/capabilities/*.json`, `src-tauri/permissions/bridge.toml` |
 | Staging build, production overrides | `src-tauri/tauri.conf.json`, `src-tauri/tauri.production.conf.json` |
 | Offline page | `fallback/` |
@@ -32,7 +38,12 @@ side-by-side staging and production builds.
   Rust-side behavior (navigation handler, menu, deep link) to a new bridge command; a new one
   follows the web application's `DesktopBridge` contract and checks its caller's origin.
 - Register `tauri-plugin-single-instance` first. Every plugin gets the least permission set in a
-  capability scoped to the window and the local page.
+  capability scoped to the window and the local page; a plugin the shell drives from Rust only
+  (notification, store, autostart, global shortcut) gets none.
+- A plugin call that waits for the main thread (the global shortcut on macOS) runs in an `async`
+  command or a spawned task, never while holding a lock the main thread takes.
+- Platform code stays behind the smallest `cfg`; the branches the local system does not compile
+  are listed in the pull request.
 - Configuration merges: `tauri build --config src-tauri/tauri.production.conf.json` overlays the
   production identifier, product name, executable name (`mainBinaryName`), scheme and URL on the
   base file; `tauri.dev.conf.json` gives `pnpm dev` its own identifier, name and scheme. Keep the base file the staging

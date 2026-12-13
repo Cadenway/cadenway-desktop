@@ -9,8 +9,12 @@
  * nothing. Each method calls one command of the shell through Tauri's internal `invoke`, captured
  * before the page runs, and sends the token, which only this closure keeps: a frame that reaches
  * the IPC without this script cannot call the commands. The shell checks the token, the caller's
- * window and origin again, and the remote-app capability lets that origin reach these three
+ * window and origin again, and the remote-app capability lets that origin reach these seven
  * commands and nothing else.
+ *
+ * The methods pass only the fields the contract names, as plain data, and answer frozen copies of
+ * what the shell returns once its shape is checked; the shell checks every argument again with
+ * the web application's own limits. The update capabilities of the contract are not offered yet.
  *
  * The global is frozen, non-writable and non-configurable, so a later script cannot replace a
  * method. The bridge grows by additions only: a new method comes with its own capability name.
@@ -37,6 +41,15 @@ interface DesktopSignInStart {
   readonly state: string;
 }
 
+/** The settings of the shell, as the port's `DesktopPreferences`. */
+interface DesktopPreferences {
+  readonly notifications: boolean;
+  readonly badge: boolean;
+  readonly closeToTray: boolean;
+  readonly launchAtLogin?: boolean;
+  readonly globalShortcut?: boolean;
+}
+
 /** The global this script defines, as the web application reads it. */
 interface CadenwayDesktop {
   readonly version: string;
@@ -44,7 +57,15 @@ interface CadenwayDesktop {
   readonly beginSignIn: () => Promise<DesktopSignInStart>;
   readonly takeVerifier: () => Promise<string | null>;
   readonly openExternal: (url: unknown) => Promise<void>;
+  readonly notify: (notification: unknown) => Promise<void>;
+  readonly setBadge: (count: unknown) => Promise<void>;
+  readonly getPreferences: () => Promise<DesktopPreferences>;
+  readonly setPreferences: (patch: unknown) => Promise<DesktopPreferences>;
 }
+
+/** The settings every answer carries, then those the shell may leave out. */
+const REQUIRED_SETTINGS = ['notifications', 'badge', 'closeToTray'] as const;
+const OPTIONAL_SETTINGS = ['launchAtLogin', 'globalShortcut'] as const;
 
 /** The window the script runs in, with the internals Tauri defines before it. */
 type BridgeWindow = Window & { readonly __TAURI_INTERNALS__?: TauriInternals };
@@ -62,19 +83,44 @@ declare const __CADENWAY_DESKTOP_CONFIG__: BridgeConfig;
   // Captured before the page runs, like `invoke`: a script that replaces `Reflect.apply` or
   // `Function.prototype.call` later does not see the calls.
   const apply = Reflect.apply;
+  const { entries, freeze, fromEntries } = Object;
 
   /** Calls one of the shell's bridge commands with the `invoke` captured at install. */
   const call = (command: string, args: Record<string, unknown> = {}): Promise<unknown> =>
     apply(invoke, internals, [command, { ...args, token }]) as Promise<unknown>;
 
+  /** Reads one field of a value the page gave, or undefined for anything but an object. */
+  const field = (value: unknown, name: string): unknown =>
+    typeof value === 'object' && value !== null
+      ? (value as Partial<Record<string, unknown>>)[name]
+      : undefined;
+
+  /** A frozen copy of the settings the shell answered, or an error when one is not a boolean. */
+  const settingsOf = (answer: unknown): DesktopPreferences => {
+    const settings: Record<string, boolean> = {};
+    for (const name of [...REQUIRED_SETTINGS, ...OPTIONAL_SETTINGS]) {
+      const value = field(answer, name);
+      const optional = (OPTIONAL_SETTINGS as readonly string[]).includes(name);
+      if (typeof value === 'boolean') settings[name] = value;
+      else if (!optional || value !== undefined) {
+        throw new Error('The desktop shell did not answer its settings.');
+      }
+    }
+    return freeze(settings) as unknown as DesktopPreferences;
+  };
+
   /** The capabilities of this version, each backed by the method of the same row. */
-  const capabilities: readonly string[] = Object.freeze([
+  const capabilities: readonly string[] = freeze([
     'auth.begin-sign-in',
     'auth.take-verifier',
     'shell.open-external',
+    'notify.show',
+    'badge.set',
+    'preferences.read',
+    'preferences.write',
   ]);
 
-  const bridge: CadenwayDesktop = Object.freeze({
+  const bridge: CadenwayDesktop = freeze({
     version: config.version,
     capabilities,
     /** Starts a new sign-in, replacing any pending one; resolves its challenge and state. */
@@ -84,7 +130,7 @@ declare const __CADENWAY_DESKTOP_CONFIG__: BridgeConfig;
       if (typeof codeChallenge !== 'string' || typeof state !== 'string') {
         throw new Error('The desktop shell did not start the sign-in.');
       }
-      return Object.freeze({ codeChallenge, state });
+      return freeze({ codeChallenge, state });
     },
     /** The verifier of the sign-in whose callback the shell accepted, once; null otherwise. */
     takeVerifier: async (): Promise<string | null> => {
@@ -99,6 +145,32 @@ declare const __CADENWAY_DESKTOP_CONFIG__: BridgeConfig;
     openExternal: async (url: unknown): Promise<void> => {
       if (typeof url !== 'string') throw new TypeError('The address must be a string.');
       await call('open_external', { url });
+    },
+    /** Shows a system notification `{ title, body, path }`; a click opens the path. */
+    notify: async (notification: unknown): Promise<void> => {
+      const title = field(notification, 'title');
+      const body = field(notification, 'body');
+      const path = field(notification, 'path');
+      if (typeof title !== 'string' || typeof body !== 'string' || typeof path !== 'string') {
+        throw new TypeError('A notification has a title, a body and a path, all strings.');
+      }
+      await call('notify', { title, body, path });
+    },
+    /** Puts the unread count on the application icon; 0 clears it. */
+    setBadge: async (count: unknown): Promise<void> => {
+      if (typeof count !== 'number') throw new TypeError('The count must be a number.');
+      await call('set_badge', { count });
+    },
+    /** The settings in effect. */
+    getPreferences: async (): Promise<DesktopPreferences> =>
+      settingsOf(await call('get_preferences')),
+    /** Changes some settings; resolves the settings then in effect. */
+    setPreferences: async (patch: unknown): Promise<DesktopPreferences> => {
+      if (typeof patch !== 'object' || patch === null || Array.isArray(patch)) {
+        throw new TypeError('A change of settings is an object.');
+      }
+      // Own enumerable fields only, copied as plain data; the shell refuses anything unknown.
+      return settingsOf(await call('set_preferences', { patch: fromEntries(entries(patch)) }));
     },
   });
 

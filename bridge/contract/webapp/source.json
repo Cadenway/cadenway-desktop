@@ -1,12 +1,16 @@
 {
   "description": "The web application's DesktopBridge port, copied byte for byte from the pinned commit. pnpm test:contract checks each file against its Git blob id, then runs the bridge against this code.",
   "repository": "Cadenway/cadenway-webapp",
-  "commit": "1a483bba8126bcbf390be8e52e21d8ff24c91619",
+  "commit": "a1c28ec4fb9c5a3dcb7d14b5ed9e32a98782575f",
   "files": {
-    "src/app/core/desktop/constants/desktop-capabilities/desktop-capabilities.constants.ts": "c93d9b98adee0e83b04123133f937fd6b70d376d",
-    "src/app/core/desktop/models/desktop-bridge/desktop-bridge.interface.ts": "db6af2e561df8b4b107a723210fc87f78824eafe",
-    "src/app/core/desktop/models/desktop-bridge/desktop-capability.type.ts": "e9a76045e29aa1e998788d6ca0c2171a8e0a08f1",
-    "src/app/core/desktop/utils/desktop-bridge/desktop-bridge.util.ts": "c02b42f147c40b8f3918fbd4df504d4a1c844d2e",
+    "src/app/core/desktop/constants/desktop-capabilities/desktop-capabilities.constants.ts": "039480f293cf5c75774ad542fc991466958f6f49",
+    "src/app/core/desktop/models/desktop-bridge/desktop-bridge.interface.ts": "7111c0366e5d2a513a466f58dbac2c9c5b9ac62e",
+    "src/app/core/desktop/models/desktop-bridge/desktop-capability.type.ts": "660d8dc640902b02e067e5eece44e3db55ae0a4d",
+    "src/app/core/desktop/models/desktop-notification/desktop-notification.interface.ts": "3c679bdaab3e3efe7f1922ea9ce9ea4c66bc95ec",
+    "src/app/core/desktop/models/desktop-preferences/desktop-preferences.interface.ts": "44a7dfbd3d28a683d5a4b2c4cb827f1e31434e92",
+    "src/app/core/desktop/models/desktop-update/desktop-update.interface.ts": "54de62941e41c8c3963555344adfe66b00d231f5",
+    "src/app/core/desktop/utils/desktop-answers/desktop-answers.util.ts": "f650c60ad1b68a72503948b4effe15ca2c6c120f",
+    "src/app/core/desktop/utils/desktop-bridge/desktop-bridge.util.ts": "c1a764e2ddfaad7785a1528064de34fd0850708f",
     "src/app/core/desktop/utils/external-url/external-url.util.ts": "cf4ebc09d37d20b0493fbfd3a5f8c8a9c35c6eee"
   }
 }
