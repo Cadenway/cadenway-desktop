@@ -9,12 +9,16 @@
   "engines": {
     "node": "^24.15.0"
   },
+  "cadenway": {
+    "requires-webapp": "0.4.0"
+  },
   "scripts": {
     "prepare": "git config core.hooksPath .githooks",
     "tauri": "tauri",
     "dev": "tauri dev --config src-tauri/tauri.dev.conf.json",
     "build": "tauri build",
     "build:production": "tauri build --config src-tauri/tauri.production.conf.json",
+    "test:release": "node --test .github/workflows/release-assets.test.mjs",
     "build:bridge": "tsc -p bridge/tsconfig.build.json",
     "format": "prettier --write . && cargo fmt --manifest-path src-tauri/Cargo.toml",
     "format:check": "prettier --check . && cargo fmt --manifest-path src-tauri/Cargo.toml --check",
@@ -24,7 +28,7 @@
     "test:fallback": "node --test fallback/tests/*.test.mjs",
     "test:bridge": "pnpm build:bridge && node --test bridge/src/*.spec.ts",
     "test:contract": "pnpm build:bridge && node --test bridge/contract/*.spec.ts",
-    "quality": "pnpm format:check && pnpm lint && pnpm test && pnpm test:fallback && pnpm test:bridge && pnpm test:contract"
+    "quality": "pnpm format:check && pnpm lint && pnpm test && pnpm test:fallback && pnpm test:bridge && pnpm test:contract && pnpm test:release"
   },
   "devDependencies": {
     "@commitlint/cli": "^21.3.0",

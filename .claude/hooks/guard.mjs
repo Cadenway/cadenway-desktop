@@ -17,7 +17,8 @@
  *     applied to the current file first; a Codex patch is applied by its adapter), see
  *     `capabilityProblem`: no shell, file system, HTTP, process or updater permission anywhere;
  *     `remote` only in `remote-app*.json`, which hold one capability for the `main` window with
- *     `"local": false`, permissions exactly `["bridge"]` and exactly one `https://<host>/*` URL
+ *     `"local": false`, permissions exactly `["bridge"]` (`["bridge-updates"]` in
+ *     `remote-app*-updates.json`) and exactly one `https://<host>/*` URL
  *     (no wildcard host, no port). A write whose result cannot be computed is refused.
  *  7. Repository-specific rules (see REPO_RULES): unsafe Rust and the workflow rules.
  *
@@ -189,8 +190,11 @@ export function capabilityProblem(rel, text) {
   if (capability.local !== false) {
     return 'a remote-app capability is for the application origin only: keep "local": false (rules/capabilities.md).';
   }
-  if (JSON.stringify(capability.permissions) !== '["bridge"]') {
-    return 'a remote-app capability grants the `bridge` permission set and nothing else (rules/capabilities.md).';
+  // remote-app*-updates.json, enabled only by the release workflow's configurations, grant the
+  // update commands' set alone; every other remote-app file the bridge set alone.
+  const set = rel.endsWith('-updates.json') ? 'bridge-updates' : 'bridge';
+  if (JSON.stringify(capability.permissions) !== JSON.stringify([set])) {
+    return `a remote-app capability grants the \`${set}\` permission set and nothing else (rules/capabilities.md).`;
   }
   const remote = capability.remote;
   const urls = isObject(remote) ? remote.urls : undefined;

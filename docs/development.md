@@ -32,13 +32,13 @@ plain `cargo` command without it stops with that instruction.
 | Capabilities or configuration   | `pnpm test`, `pnpm tauri build --debug --no-bundle`, with the production config too                       |
 | Offline page (`fallback/`)      | `pnpm test:fallback`, then open it with `pnpm dev` while offline                                          |
 | Dependencies (Cargo)            | `pnpm lint`, `pnpm test`, `cargo deny --manifest-path src-tauri/Cargo.toml check advisories bans sources` |
-| Workflows                       | `actionlint` when installed, and the CI run of the pull request                                           |
+| Workflows                       | `pnpm test:release`, `actionlint` and `zizmor` when installed, and the CI run of the pull request         |
 | Docs or agent instructions only | Scoped formatting (`pnpm format:check`) and link review                                                   |
 
 ## Full local quality gate
 
 Run the commands below from this repository, in order, and stop at the first failure.
-`pnpm quality` runs the first six.
+`pnpm quality` runs the first seven.
 
 ```bash
 pnpm format:check
@@ -47,8 +47,10 @@ pnpm test            # the bridge's build, then cargo test
 pnpm test:fallback
 pnpm test:bridge     # the init script in a sandboxed page
 pnpm test:contract   # the init script against the web application's DesktopBridge port
+pnpm test:release    # the release's asset names, updater manifests, checksums, signing configuration
 pnpm tauri build --debug --no-bundle
 pnpm tauri build --debug --no-bundle --config src-tauri/tauri.production.conf.json
+pnpm tauri build --debug --no-bundle --config src-tauri/tauri.dev.conf.json
 ```
 
 For a focused run, pass a test name filter to Cargo (`pnpm test -- navigation`) or a file to Node
@@ -75,5 +77,13 @@ runs `cargo deny` and compares the `.claude` and `.codex` copies of rules and sk
 Branch from `main` (`<type>/<kebab-description>`), commit with Conventional Commits, and open a pull
 request that squash-merges after review and green CI. release-please opens the release pull request
 and bumps the version in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`
-together; its merge tags the release. Signed installers, the updater and the Deploy workflow come
-with the release steps of the plan.
+together; its merge tags the release, and the release workflow builds, signs and publishes it:
+see [release](release.md). The Deploy workflow, which offers a released version to installed
+applications, comes with the next step of the plan.
+
+No local build has an updater: the updater's configuration and public key come from the release
+workflow alone (`tauri.updater.conf.json`, `tauri.production.updater.conf.json` and the
+`TAURI_UPDATER_PUBKEY` variable). Building with those overlays locally needs the updater's private
+key to sign the packages; do not. A change of the updater or of the update commands is checked by
+`pnpm test` (`update.rs`, the merged configurations) and `pnpm test:bridge`/`test:contract` (the
+script with `updates` on).

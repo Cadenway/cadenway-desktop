@@ -9,24 +9,33 @@
  * nothing. Each method calls one command of the shell through Tauri's internal `invoke`, captured
  * before the page runs, and sends the token, which only this closure keeps: a frame that reaches
  * the IPC without this script cannot call the commands. The shell checks the token, the caller's
- * window and origin again, and the remote-app capability lets that origin reach these seven
- * commands and nothing else.
+ * window and origin again, and the remote-app capabilities let that origin reach these commands
+ * and nothing else.
  *
  * The methods pass only the fields the contract names, as plain data, and answer frozen copies of
  * what the shell returns once its shape is checked; the shell checks every argument again with
- * the web application's own limits. The update capabilities of the contract are not offered yet.
+ * the web application's own limits.
+ *
+ * The update capabilities (`update.on-ready`, `update.restart`, `update.check`) and their methods
+ * exist only when the shell says it updates itself (`updates`, the release workflow's builds).
+ * `onUpdateReady` listens through `await_update`, which the shell answers once an update other
+ * than the last one announced is ready, at once when one already is: each listener hears of each
+ * ready version once, a listener added after the announcement included, and only a
+ * `major.minor.patch` version is passed on.
  *
  * The global is frozen, non-writable and non-configurable, so a later script cannot replace a
  * method. The bridge grows by additions only: a new method comes with its own capability name.
  */
 
 /**
- * What the shell writes in place of the placeholder: its version, the application origin and the
- * launch's bridge token, which the script removes from the object once it holds it.
+ * What the shell writes in place of the placeholder: its version, the application origin, whether
+ * it updates itself and the launch's bridge token, which the script removes from the object once
+ * it holds it.
  */
 interface BridgeConfig {
   readonly version: string;
   readonly origin: string;
+  readonly updates?: boolean;
   token?: string;
 }
 
@@ -61,6 +70,24 @@ interface CadenwayDesktop {
   readonly setBadge: (count: unknown) => Promise<void>;
   readonly getPreferences: () => Promise<DesktopPreferences>;
   readonly setPreferences: (patch: unknown) => Promise<DesktopPreferences>;
+  readonly onUpdateReady?: (listener: unknown) => () => void;
+  readonly restartToUpdate?: () => Promise<void>;
+  readonly checkForUpdates?: () => Promise<DesktopUpdateCheck>;
+}
+
+/** A downloaded update, as the port's `DesktopUpdate`. */
+interface DesktopUpdate {
+  readonly version: string;
+}
+
+/** The outcome of a check for updates, as the port's `DesktopUpdateCheck`. */
+type DesktopUpdateCheck = 'up-to-date' | 'downloading' | 'ready' | 'unavailable';
+
+/** A listener of `onUpdateReady` and the last version it heard of. */
+interface UpdateListener {
+  readonly listener: (update: DesktopUpdate) => unknown;
+  active: boolean;
+  heard: string | null;
 }
 
 /** The settings every answer carries, then those the shell may leave out. */
@@ -84,6 +111,18 @@ declare const __CADENWAY_DESKTOP_CONFIG__: BridgeConfig;
   // `Function.prototype.call` later does not see the calls.
   const apply = Reflect.apply;
   const { entries, freeze, fromEntries } = Object;
+  const exec = RegExp.prototype.exec;
+  // In the closure, out of the page's reach: a classic script's top-level constants are globals.
+  /** The answers of `check_for_updates` the port knows; any other reads as `unavailable`. */
+  const UPDATE_CHECKS: readonly DesktopUpdateCheck[] = freeze([
+    'up-to-date',
+    'downloading',
+    'ready',
+    'unavailable',
+  ]);
+  /** A version as the port reads it, and the longest the script passes on. */
+  const RELEASE_VERSION = /^\d+\.\d+\.\d+$/u;
+  const VERSION_LENGTH = 32;
 
   /** Calls one of the shell's bridge commands with the `invoke` captured at install. */
   const call = (command: string, args: Record<string, unknown> = {}): Promise<unknown> =>
@@ -109,6 +148,92 @@ declare const __CADENWAY_DESKTOP_CONFIG__: BridgeConfig;
     return freeze(settings) as unknown as DesktopPreferences;
   };
 
+  /** The version of a ready update the shell announced, when it is `major.minor.patch`. */
+  const versionOf = (answer: unknown): string | null => {
+    const version = field(answer, 'version');
+    return typeof version === 'string' &&
+      version.length <= VERSION_LENGTH &&
+      apply(exec, RELEASE_VERSION, [version]) !== null
+      ? version
+      : null;
+  };
+
+  /** The listeners of `onUpdateReady`, the version last announced and whether one waits for it. */
+  const listeners: UpdateListener[] = [];
+  let announced: string | null = null;
+  let waiting = false;
+
+  /** Tells a listener about the version announced, once. */
+  const tell = (entry: UpdateListener): void => {
+    if (!entry.active || announced === null || entry.heard === announced) return;
+    entry.heard = announced;
+    try {
+      apply(entry.listener, undefined, [freeze({ version: announced })]);
+    } catch {
+      // A listener's own failure stays its own.
+    }
+  };
+
+  /** Waits for each update the shell announces, until it refuses or answers out of shape. */
+  const waitForUpdates = async (): Promise<void> => {
+    waiting = true;
+    for (;;) {
+      let version: string | null;
+      try {
+        version = versionOf(await call('await_update', { seen: announced }));
+      } catch {
+        version = null;
+      }
+      if (version === null || version === announced) {
+        waiting = false;
+        return;
+      }
+      announced = version;
+      for (let index = 0; index < listeners.length; index += 1) {
+        const entry = listeners[index];
+        if (entry !== undefined) tell(entry);
+      }
+    }
+  };
+
+  /** The update methods, in the builds that update themselves. */
+  const updateMethods = {
+    /** Calls the listener with each update the shell downloaded; answers the unsubscribe. */
+    onUpdateReady: (listener: unknown): (() => void) => {
+      if (typeof listener !== 'function') throw new TypeError('The listener must be a function.');
+      const entry: UpdateListener = {
+        listener: listener as UpdateListener['listener'],
+        active: true,
+        heard: null,
+      };
+      listeners[listeners.length] = entry;
+      // An update announced before this listener: told after this call returns.
+      if (announced !== null) {
+        void (async (): Promise<void> => {
+          await undefined;
+          tell(entry);
+        })();
+      }
+      if (!waiting) void waitForUpdates();
+      return (): void => {
+        entry.active = false;
+      };
+    },
+    /** Installs the downloaded update and restarts the shell. */
+    restartToUpdate: async (): Promise<void> => {
+      await call('restart_to_update');
+    },
+    /** Asks the shell to look for an update now. */
+    checkForUpdates: async (): Promise<DesktopUpdateCheck> => {
+      const answer: unknown = await call('check_for_updates');
+      for (let index = 0; index < UPDATE_CHECKS.length; index += 1) {
+        if (answer === UPDATE_CHECKS[index]) return answer as DesktopUpdateCheck;
+      }
+      return 'unavailable';
+    },
+  };
+  const updates = config.updates === true;
+
   /** The capabilities of this version, each backed by the method of the same row. */
   const capabilities: readonly string[] = freeze([
     'auth.begin-sign-in',
@@ -118,6 +243,7 @@ declare const __CADENWAY_DESKTOP_CONFIG__: BridgeConfig;
     'badge.set',
     'preferences.read',
     'preferences.write',
+    ...(updates ? ['update.on-ready', 'update.restart', 'update.check'] : []),
   ]);
 
   const bridge: CadenwayDesktop = freeze({
@@ -172,6 +298,7 @@ declare const __CADENWAY_DESKTOP_CONFIG__: BridgeConfig;
       // Own enumerable fields only, copied as plain data; the shell refuses anything unknown.
       return settingsOf(await call('set_preferences', { patch: fromEntries(entries(patch)) }));
     },
+    ...(updates ? updateMethods : {}),
   });
 
   Object.defineProperty(scope, 'cadenwayDesktop', {

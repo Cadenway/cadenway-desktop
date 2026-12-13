@@ -46,6 +46,16 @@ service by volume, and reports from automated scanners without a demonstrated im
 
 Only the version currently deployed in production receives security fixes.
 
+## Verifying a release
+
+Every package of a release is listed in its `SHA256SUMS`, signed with the Cadenway release key
+(`SHA256SUMS.asc`), and has a build provenance attestation
+(`gh attestation verify <file> --repo Cadenway/cadenway-desktop`). The macOS packages are signed
+with a Developer ID and notarized, the Windows ones signed through Azure Artifact Signing. The
+installed application only installs an update signed with the updater key it was built with, and
+only one whose signature names the version announced. How releases are signed, and how the keys
+are rotated: [release](../docs/release.md).
+
 ## Rules for contributors
 
 - Never commit a secret, a token, a password or a private key. Production secrets are encrypted with

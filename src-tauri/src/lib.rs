@@ -9,7 +9,8 @@
 //! deep link of the build's scheme ([`deeplink`]), and for the desktop's own features: system
 //! notifications ([`notification`]), the unread count on the icon ([`badge`]) and the shell's
 //! settings ([`preferences`]). A tray icon ([`tray`]) keeps the shell at hand once the window is
-//! closed to it, and an optional global shortcut ([`shortcut`]) brings it forward.
+//! closed to it, and an optional global shortcut ([`shortcut`]) brings it forward. The builds of
+//! the release workflow update themselves from the environment's feed ([`update`]).
 
 mod badge;
 mod bridge;
@@ -23,6 +24,7 @@ mod preferences;
 mod shortcut;
 mod target;
 mod tray;
+mod update;
 
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{
@@ -41,6 +43,7 @@ use crate::notification::Shown;
 use crate::preferences::Settings;
 use crate::shortcut::Availability;
 use crate::target::AppTarget;
+use crate::update::Updates;
 
 /// Label of the only window.
 pub(crate) const MAIN_WINDOW: &str = "main";
@@ -92,6 +95,9 @@ pub fn run() {
             bridge::set_badge,
             bridge::get_preferences,
             bridge::set_preferences,
+            bridge::await_update,
+            bridge::restart_to_update,
+            bridge::check_for_updates,
         ])
         .setup(|app| {
             let override_url = if cfg!(debug_assertions) {
@@ -103,15 +109,23 @@ pub fn run() {
             let configured = AppTarget::resolve(plugins.get(target::CONFIG_KEY), None).ok();
             let target = AppTarget::resolve(plugins.get(target::CONFIG_KEY), override_url)?;
             let scheme = LinkScheme::resolve(plugins.get(deeplink::CONFIG_KEY))?;
+            // Only the release workflow's builds configure the updater, and only a package the
+            // updater may replace uses it; any other build registers no updater at all.
+            let updates = update::is_configured(plugins.get(update::CONFIG_KEY))
+                && update::replaces(tauri::utils::platform::bundle_type());
+            if updates {
+                app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
+            }
             // The capability files name the configured address only; a debug build sent elsewhere
             // grants the bridge to that origin instead.
             if cfg!(debug_assertions) && configured.as_ref() != Some(&target) {
-                app.add_capability(bridge::override_capability(&target))?;
+                app.add_capability(bridge::override_capability(&target, updates))?;
             }
             let token = BridgeToken::generate().ok_or("the system's random generator failed")?;
             let version = &app.package_info().version;
             let version = (version.major, version.minor, version.patch);
-            let script = bridge::init_script(version, &target, &token);
+            let script = bridge::init_script(version, &target, updates, &token);
+            app.manage(Updates::new(updates));
             app.manage(token);
             app.manage(target.clone());
             app.manage(scheme);
@@ -128,6 +142,9 @@ pub fn run() {
             notification::listen(app.handle());
             tray::create(app.handle())?;
             deeplink::listen(app.handle());
+            if updates {
+                update::start(app.handle());
+            }
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -138,7 +155,10 @@ pub fn run() {
         if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = event {
             focus_main_window(app);
         }
-        let _ = (app, event);
+        // A downloaded update is installed as the shell exits; the next launch runs it.
+        if let tauri::RunEvent::Exit = event {
+            update::install_on_exit(app);
+        }
     });
 }
 

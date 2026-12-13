@@ -7,7 +7,8 @@ const SCRIPTS: &[&str] =
 
 /// The shell's own commands, declared so a capability can grant them one by one; nothing is
 /// granted unless a file in capabilities/ names it: `connect` for the offline page, the bridge
-/// commands (permissions/bridge.toml) for the build's application origin.
+/// commands (permissions/bridge.toml) for the build's application origin, the update commands
+/// only in the builds that update themselves.
 const COMMANDS: &[&str] = &[
     "connect",
     "begin_sign_in",
@@ -17,6 +18,9 @@ const COMMANDS: &[&str] = &[
     "set_badge",
     "get_preferences",
     "set_preferences",
+    "await_update",
+    "restart_to_update",
+    "check_for_updates",
 ];
 
 fn main() {

@@ -1,4 +1,5 @@
-//! The `window.cadenwayDesktop` bridge: its init script and the seven commands behind it.
+//! The `window.cadenwayDesktop` bridge: its init script and the commands behind it, seven in
+//! every build and three more in the builds that update themselves.
 //!
 //! The web application owns the contract (`DesktopBridge` in cadenway-webapp,
 //! `src/app/core/desktop`); the shell implements version 1 of it in `bridge/src` and checks it
@@ -8,7 +9,9 @@
 //!
 //! - the remote-app capability of the build (`capabilities/remote-app*.json`, chosen by the
 //!   build's configuration) lets exactly the build's origin call exactly the `bridge` permission
-//!   set (`permissions/bridge.toml`): these seven commands, nothing generic, no plugin;
+//!   set (`permissions/bridge.toml`): these seven commands, nothing generic, no plugin; the
+//!   builds with an updater add `capabilities/remote-app*-updates.json` and its `bridge-updates`
+//!   set, the three update commands;
 //! - each command requires the launch's [`BridgeToken`], which only the init script of the top
 //!   frame holds, in its closure: a frame that reaches the IPC without that script (the Linux webview may
 //!   give frames the IPC) cannot call them;
@@ -21,9 +24,14 @@
 //!   show a notification ([`Notice`]) whose click opens a path of the application, put a count on
 //!   the icon ([`parse_count`]), and read or change the shell's own settings ([`Patch`]).
 //!
-//! The update capabilities of the contract (`update.on-ready`, `update.restart`,
-//! `update.check`) are not offered yet: the web application then listens to nothing and hides
-//! them.
+//! The update capabilities of the contract (`update.on-ready`, `update.restart`, `update.check`)
+//! are offered only by a build with an updater ([`crate::update`]): the script lists them, and
+//! `await_update`, `restart_to_update` and `check_for_updates` answer, only there; elsewhere the
+//! commands answer `unavailable` and the web application listens to nothing and hides them. The
+//! shell tells the page about a ready update through `await_update`, which the script calls and
+//! which answers once an update other than the one the page has seen is ready: like every
+//! command, only the token holder in the main window on the application's origin gets it, checked
+//! again when it answers, and the script passes only a `major.minor.patch` version on.
 //!
 //! A debug build pointed elsewhere by `CADENWAY_APP_URL` gets the same capability for that address
 //! at start-up ([`override_capability`]); a release build never does.
@@ -43,6 +51,7 @@ use crate::navigation::{external_address, has_credentials};
 use crate::notification::{self, Notice, Shown};
 use crate::preferences::{self, Answer, Patch, Settings, System, WriteError};
 use crate::target::AppTarget;
+use crate::update::{self, Announced, Check, Seen, Updates};
 
 /// The compiled init script, from `bridge/src/cadenway-desktop.ts` (`pnpm build:bridge`).
 const SCRIPT: &str = include_str!("../../bridge/dist/cadenway-desktop.js");
@@ -52,6 +61,9 @@ const CONFIG_PLACEHOLDER: &str = "__CADENWAY_DESKTOP_CONFIG__";
 
 /// The application's permission set of the bridge commands (`permissions/bridge.toml`).
 const PERMISSION_SET: &str = "bridge";
+
+/// The permission set of the update commands, granted only by the builds with an updater.
+const UPDATE_PERMISSION_SET: &str = "bridge-updates";
 
 /// Identifier of the capability a debug build adds for an overridden address.
 const OVERRIDE_CAPABILITY: &str = "remote-app-override";
@@ -90,29 +102,32 @@ impl BridgeToken {
 }
 
 /// The init script of the main window: the compiled bridge with this build's version, as
-/// `major.minor.patch` as the web application expects, its application origin and the launch's
-/// token.
+/// `major.minor.patch` as the web application expects, its application origin, whether it
+/// updates itself and the launch's token.
 pub fn init_script(
     (major, minor, patch): (u64, u64, u64),
     target: &AppTarget,
+    updates: bool,
     token: &BridgeToken,
 ) -> String {
     let config = serde_json::json!({
         "version": format!("{major}.{minor}.{patch}"),
         "origin": target.origin(),
+        "updates": updates,
         "token": token.0,
     });
     SCRIPT.replacen(CONFIG_PLACEHOLDER, &config.to_string(), 1)
 }
 
 /// The remote-app capability for an address that no capability file names: a debug build's
-/// `CADENWAY_APP_URL`. Same window, same permission set, that origin only.
-pub fn override_capability(target: &AppTarget) -> CapabilityBuilder {
-    CapabilityBuilder::new(OVERRIDE_CAPABILITY)
+/// `CADENWAY_APP_URL`. Same window, same permission sets, that origin only.
+pub fn override_capability(target: &AppTarget, updates: bool) -> CapabilityBuilder {
+    let capability = CapabilityBuilder::new(OVERRIDE_CAPABILITY)
         .remote(remote_pattern(target))
         .local(false)
         .window(crate::MAIN_WINDOW)
-        .permission(PERMISSION_SET)
+        .permission(PERMISSION_SET);
+    if updates { capability.permission(UPDATE_PERMISSION_SET) } else { capability }
 }
 
 /// The URL pattern of every page of the application's origin, as the capability files write it.
@@ -281,13 +296,73 @@ pub fn set_preferences(
     Ok(preferences::read(&system, &settings))
 }
 
+/// The update state of a build that updates itself; `unavailable` in any other build.
+fn enabled_updates<'a>(updates: &'a State<'_, Updates>) -> Result<&'a Updates, BridgeError> {
+    if updates.is_enabled() { Ok(updates.inner()) } else { Err(BridgeError::Unavailable) }
+}
+
+/// `checkForUpdates`: asks the feed now and answers `up-to-date`, `downloading`, `ready` or
+/// `unavailable`; a different version downloads in the background.
+#[tauri::command]
+pub async fn check_for_updates(
+    app: AppHandle,
+    window: WebviewWindow,
+    target: State<'_, AppTarget>,
+    bridge_token: State<'_, BridgeToken>,
+    updates: State<'_, Updates>,
+    token: String,
+) -> Result<Check, BridgeError> {
+    check_caller(&window, &target, &bridge_token, &token)?;
+    enabled_updates(&updates)?;
+    Ok(update::check(&app).await)
+}
+
+/// `restartToUpdate`: installs the downloaded update and restarts the shell; refused when none is
+/// ready.
+#[tauri::command(async)]
+pub fn restart_to_update(
+    app: AppHandle,
+    window: WebviewWindow,
+    target: State<'_, AppTarget>,
+    bridge_token: State<'_, BridgeToken>,
+    updates: State<'_, Updates>,
+    token: String,
+) -> Result<(), BridgeError> {
+    check_caller(&window, &target, &bridge_token, &token)?;
+    let pending = enabled_updates(&updates)?.take_ready().ok_or(BridgeError::Refused)?;
+    if !pending.install() {
+        return Err(BridgeError::Failed);
+    }
+    app.restart()
+}
+
+/// What `onUpdateReady` listens with: answers `{ version }` once an update other than `seen` (the
+/// version the page already announced, or `null`) is ready, at once when one already is. The
+/// caller is checked again when it answers: a window that left the application gets nothing.
+#[tauri::command]
+pub async fn await_update(
+    window: WebviewWindow,
+    target: State<'_, AppTarget>,
+    bridge_token: State<'_, BridgeToken>,
+    updates: State<'_, Updates>,
+    seen: Value,
+    token: String,
+) -> Result<Announced, BridgeError> {
+    check_caller(&window, &target, &bridge_token, &token)?;
+    let seen = Seen::parse(&seen).ok_or(BridgeError::Refused)?;
+    let version =
+        enabled_updates(&updates)?.next_ready(&seen).await.ok_or(BridgeError::Unavailable)?;
+    check_caller(&window, &target, &bridge_token, &token)?;
+    Ok(Announced { version })
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
 
     use super::*;
 
-    /// The bridge's commands, in the order of `permissions/bridge.toml`.
+    /// The bridge's commands in every build, in the order of `permissions/bridge.toml`.
     const COMMANDS: [&str; 7] = [
         "begin_sign_in",
         "take_verifier",
@@ -297,6 +372,9 @@ mod tests {
         "get_preferences",
         "set_preferences",
     ];
+
+    /// The update commands of the builds with an updater, in the order of their set.
+    const UPDATE_COMMANDS: [&str; 3] = ["await_update", "restart_to_update", "check_for_updates"];
 
     fn target() -> AppTarget {
         AppTarget::parse("https://app.staging.cadenway.com/", false).unwrap()
@@ -322,14 +400,28 @@ mod tests {
         }
     }
 
-    /// The configuration of each build: staging, production, and `pnpm dev`.
-    fn builds() -> [(&'static str, Value); 3] {
+    /// The configuration of each build: staging, production and `pnpm dev`, then the staging and
+    /// production builds of the release workflow, before it adds the updater's public key.
+    fn builds() -> [(&'static str, Value); 5] {
         let staging = parsed(include_str!("../tauri.conf.json"));
         let mut production = staging.clone();
         merge(&mut production, &parsed(include_str!("../tauri.production.conf.json")));
         let mut dev = staging.clone();
         merge(&mut dev, &parsed(include_str!("../tauri.dev.conf.json")));
-        [("staging", staging), ("production", production), ("dev", dev)]
+        let mut staging_release = staging.clone();
+        merge(&mut staging_release, &parsed(include_str!("../tauri.updater.conf.json")));
+        let mut production_release = production.clone();
+        merge(
+            &mut production_release,
+            &parsed(include_str!("../tauri.production.updater.conf.json")),
+        );
+        [
+            ("staging", staging),
+            ("production", production),
+            ("dev", dev),
+            ("staging release", staging_release),
+            ("production release", production_release),
+        ]
     }
 
     fn capability_files() -> Vec<Value> {
@@ -337,7 +429,23 @@ mod tests {
             parsed(include_str!("../capabilities/offline-page.json")),
             parsed(include_str!("../capabilities/remote-app.json")),
             parsed(include_str!("../capabilities/remote-app-production.json")),
+            parsed(include_str!("../capabilities/remote-app-updates.json")),
+            parsed(include_str!("../capabilities/remote-app-production-updates.json")),
         ]
+    }
+
+    /// The `permissions = [...]` line of each set of `permissions/bridge.toml`, in order.
+    fn granted_sets() -> Vec<&'static str> {
+        include_str!("../permissions/bridge.toml")
+            .lines()
+            .filter(|line| line.starts_with("permissions = "))
+            .collect()
+    }
+
+    fn permission_line(commands: &[&str]) -> String {
+        let names: Vec<String> =
+            commands.iter().map(|command| format!("allow-{}", command.replace('_', "-"))).collect();
+        format!("permissions = {}", json!(names)).replace(',', ", ")
     }
 
     #[test]
@@ -355,26 +463,28 @@ mod tests {
     #[test]
     fn configures_the_script_with_the_version_and_the_origin() {
         let token = BridgeToken("dG9rZW4".into());
-        let script = init_script((1, 2, 3), &target(), &token);
+        let script = init_script((1, 2, 3), &target(), false, &token);
         assert!(script.contains(r#""token":"dG9rZW4""#), "{script}");
         assert!(!script.contains(CONFIG_PLACEHOLDER));
         // Key order depends on serde_json's features; each pair is checked on its own.
         assert!(script.contains(r#""version":"1.2.3""#), "{script}");
         assert!(script.contains(r#""origin":"https://app.staging.cadenway.com""#), "{script}");
+        assert!(script.contains(r#""updates":false"#), "{script}");
         assert_eq!(SCRIPT.matches(CONFIG_PLACEHOLDER).count(), 1);
+        let updating = init_script((1, 2, 3), &target(), true, &token);
+        assert!(updating.contains(r#""updates":true"#), "{updating}");
     }
 
     #[test]
     fn the_script_checks_its_origin_and_calls_only_the_bridge_commands() {
         assert!(SCRIPT.contains("location.origin !== config.origin"));
         assert!(SCRIPT.contains("delete config.token"));
-        for command in COMMANDS {
+        for command in COMMANDS.iter().chain(&UPDATE_COMMANDS) {
             assert!(SCRIPT.contains(&format!("call('{command}'")), "{command}");
         }
-        assert_eq!(SCRIPT.matches("call('").count(), COMMANDS.len());
-        for capability in ["'update.on-ready'", "'update.restart'", "'update.check'"] {
-            assert!(!SCRIPT.contains(capability), "{capability} is not offered yet");
-        }
+        assert_eq!(SCRIPT.matches("call('").count(), COMMANDS.len() + UPDATE_COMMANDS.len());
+        // The update capabilities are listed only when the shell says it updates itself.
+        assert!(SCRIPT.contains("config.updates === true"));
     }
 
     #[test]
@@ -425,22 +535,38 @@ mod tests {
                 .collect();
             let remote: Vec<&Value> =
                 enabled.iter().copied().filter(|file| file.get("remote").is_some()).collect();
-            assert_eq!(enabled.len(), 2, "{build}");
-            assert_eq!(remote.len(), 1, "{build}");
-            assert_eq!(remote[0]["remote"], json!({ "urls": [format!("{origin}/*")] }), "{build}");
-            assert_eq!(remote[0]["local"], json!(false), "{build}");
-            assert_eq!(remote[0]["windows"], json!([crate::MAIN_WINDOW]), "{build}");
+            let updates = build.ends_with("release");
+            assert_eq!(enabled.len(), if updates { 3 } else { 2 }, "{build}");
+            assert_eq!(remote.len(), enabled.len() - 1, "{build}");
+            for file in &remote {
+                assert_eq!(file["remote"], json!({ "urls": [format!("{origin}/*")] }), "{build}");
+                assert_eq!(file["local"], json!(false), "{build}");
+                assert_eq!(file["windows"], json!([crate::MAIN_WINDOW]), "{build}");
+            }
             assert_eq!(remote[0]["permissions"], json!([PERMISSION_SET]), "{build}");
+            if updates {
+                assert_eq!(remote[1]["permissions"], json!([UPDATE_PERMISSION_SET]), "{build}");
+            }
         }
     }
 
     #[test]
     fn the_merged_configurations_enable_each_build_own_capabilities() {
-        // The production overlay replaces the staging list instead of adding to it.
+        // An overlay replaces the list it overrides instead of adding to it.
         let expected = [
             ("staging", json!(["offline-page", "remote-app"]), "cadenway-staging"),
             ("production", json!(["offline-page", "remote-app-production"]), "cadenway"),
             ("dev", json!(["offline-page", "remote-app"]), "cadenway-dev"),
+            (
+                "staging release",
+                json!(["offline-page", "remote-app", "remote-app-updates"]),
+                "cadenway-staging",
+            ),
+            (
+                "production release",
+                json!(["offline-page", "remote-app-production", "remote-app-production-updates"]),
+                "cadenway",
+            ),
         ];
         for ((build, config), (name, capabilities, scheme)) in builds().into_iter().zip(expected) {
             assert_eq!(build, name);
@@ -467,6 +593,13 @@ mod tests {
             ),
             ("production", "com.cadenway.desktop", "cadenway-desktop", "Cadenway"),
             ("dev", "com.cadenway.desktop.dev", "cadenway-desktop-dev", "Cadenway Dev"),
+            (
+                "staging release",
+                "com.cadenway.desktop.staging",
+                "cadenway-desktop-staging",
+                "Cadenway Staging",
+            ),
+            ("production release", "com.cadenway.desktop", "cadenway-desktop", "Cadenway"),
         ];
         let builds = builds();
         for ((build, config), (name, identifier, binary, product)) in builds.iter().zip(expected) {
@@ -475,12 +608,43 @@ mod tests {
             assert_eq!(config["mainBinaryName"], json!(binary), "{build}");
             assert_eq!(config["productName"], json!(product), "{build}");
         }
+        // A release build is the build it updates; the three others never share an installation.
         for field in ["/identifier", "/mainBinaryName", "/productName", "/plugins/deep-link"] {
             let values: Vec<&Value> =
-                builds.iter().map(|(_, config)| config.pointer(field).unwrap()).collect();
+                builds[..3].iter().map(|(_, config)| config.pointer(field).unwrap()).collect();
             for (index, value) in values.iter().enumerate() {
                 assert!(!values[index + 1..].contains(value), "{field} is shared: {value}");
             }
+        }
+    }
+
+    #[test]
+    fn only_the_release_builds_update_themselves_from_their_own_feed() {
+        let key =
+            json!({ "plugins": { "updater": { "pubkey": "added by the release workflow" } } });
+        for (build, config) in builds() {
+            let updater = config.pointer("/plugins/updater");
+            if !build.ends_with("release") {
+                assert_eq!(updater, None, "{build} has no updater");
+                assert_eq!(config.pointer("/bundle/createUpdaterArtifacts"), None, "{build}");
+                continue;
+            }
+            // The domain of the build's application: app.<domain> → updates.<domain>.
+            let app_url = config.pointer("/plugins/cadenway/appUrl").unwrap().as_str().unwrap();
+            let host = Url::parse(app_url).unwrap().host_str().unwrap().to_owned();
+            let domain = host.strip_prefix("app.").unwrap();
+            let feed = format!("https://updates.{domain}/desktop/update.json");
+            let updater = updater.unwrap();
+            assert_eq!(updater["endpoints"], json!([feed]), "{build}");
+            assert_eq!(updater["requireSignedVersion"], json!(true), "{build}");
+            assert_eq!(updater["windows"], json!({ "installMode": "passive" }), "{build}");
+            assert_eq!(config.pointer("/bundle/createUpdaterArtifacts"), Some(&json!(true)));
+            // The repository holds no key: without the workflow's, the build has no updater.
+            assert_eq!(updater.get("pubkey"), None, "{build}");
+            assert!(!update::is_configured(Some(updater)), "{build}");
+            let mut released = config.clone();
+            merge(&mut released, &key);
+            assert!(update::is_configured(released.pointer("/plugins/updater")), "{build}");
         }
     }
 
@@ -492,20 +656,25 @@ mod tests {
     }
 
     #[test]
-    fn only_the_bridge_set_reaches_remote_content() {
+    fn only_the_bridge_sets_reach_remote_content() {
         for file in capability_files() {
             if file.get("remote").is_some() {
-                assert_eq!(file["permissions"], json!([PERMISSION_SET]), "{file}");
+                let identifier = file["identifier"].as_str().unwrap();
+                let set = if identifier.ends_with("-updates") {
+                    UPDATE_PERMISSION_SET
+                } else {
+                    PERMISSION_SET
+                };
+                assert_eq!(file["permissions"], json!([set]), "{file}");
                 assert_eq!(file["local"], json!(false), "{file}");
             } else {
                 assert_eq!(file["permissions"], json!(["allow-connect"]), "{file}");
             }
         }
-        let set = include_str!("../permissions/bridge.toml");
-        let granted = set.lines().find(|line| line.starts_with("permissions = ")).unwrap();
-        let expected: Vec<String> =
-            COMMANDS.iter().map(|command| format!("allow-{}", command.replace('_', "-"))).collect();
-        assert_eq!(granted, format!("permissions = {}", json!(expected)).replace(',', ", "));
+        assert_eq!(granted_sets(), [permission_line(&COMMANDS), permission_line(&UPDATE_COMMANDS)]);
+        let sets = include_str!("../permissions/bridge.toml");
+        assert!(sets.contains(&format!("identifier = \"{PERMISSION_SET}\"")));
+        assert!(sets.contains(&format!("identifier = \"{UPDATE_PERMISSION_SET}\"")));
     }
 
     #[test]

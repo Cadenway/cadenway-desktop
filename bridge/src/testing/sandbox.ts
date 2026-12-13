@@ -42,6 +42,8 @@ export interface PageOptions {
   readonly respond?: Respond;
   /** The launch's bridge token, or null for a configuration without one; `TOKEN` by default. */
   readonly token?: string | null;
+  /** Whether the shell updates itself, as the release workflow's builds do; false by default. */
+  readonly updates?: boolean;
 }
 
 /** A page after the script ran. */
@@ -61,9 +63,11 @@ export async function bridgeScript(
   version: string = VERSION,
   origin: string = APP_ORIGIN,
   token: string | null = TOKEN,
+  updates = false,
 ) {
   const source = await readFile(SCRIPT_URL, 'utf8');
-  const config = token === null ? { version, origin } : { version, origin, token };
+  const config =
+    token === null ? { version, origin, updates } : { version, origin, updates, token };
   return source.replace(CONFIG_PLACEHOLDER, JSON.stringify(config));
 }
 
@@ -91,6 +95,7 @@ export async function loadPage(options: PageOptions = {}): Promise<Page> {
     VERSION,
     APP_ORIGIN,
     options.token === undefined ? TOKEN : options.token,
+    options.updates === true,
   );
   const context = createContext(window);
   runInContext(script, context);

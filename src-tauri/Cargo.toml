@@ -20,6 +20,9 @@ tauri-build = { version = "2.8.0", features = [] }
 getrandom = "0.3.4"
 # The probe uses the operating system's certificate store and proxy settings, as the webview does.
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "system-proxy", "http2"] }
+# The update versions the shell compares and announces (src/update.rs); already in the tree through
+# Tauri and its updater.
+semver = "1.0.28"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 # The S256 challenge of the handoff (RFC 7636); already in the tree through Tauri and wry.
@@ -38,7 +41,13 @@ tauri-plugin-opener = "2.7.3"
 # `deep-link` hands the link of a second launch (Windows, Linux) to the running instance.
 tauri-plugin-single-instance = { version = "2.5.5", features = ["deep-link"] }
 tauri-plugin-store = "2.5.1"
+# Registered only in the release builds whose configuration sets it up (src/update.rs); the same TLS
+# and proxy settings as the probe; `zip` (zip, tar and gzip) unpacks the macOS `.app.tar.gz`.
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["native-tls", "system-proxy", "zip"] }
 tauri-plugin-window-state = "2.5.1"
+# The update's state shared with the page's waiting call, and the check's timer; already in the tree
+# through Tauri, which runs on it.
+tokio = { version = "1.54.1", features = ["sync", "time"] }
 url = "2.5.9"
 
 # The system's language for the tray menu (src/locale.rs), through the system's own safe API: the
