@@ -125,7 +125,7 @@ pub fn run() {
             let version = &app.package_info().version;
             let version = (version.major, version.minor, version.patch);
             let script = bridge::init_script(version, &target, updates, &token);
-            app.manage(Updates::new(updates));
+            app.manage::<Updates>(Updates::new(updates));
             app.manage(token);
             app.manage(target.clone());
             app.manage(scheme);

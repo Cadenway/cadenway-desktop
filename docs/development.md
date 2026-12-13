@@ -83,7 +83,7 @@ applications, comes with the next step of the plan.
 
 No local build has an updater: the updater's configuration and public key come from the release
 workflow alone (`tauri.updater.conf.json`, `tauri.production.updater.conf.json` and the
-`TAURI_UPDATER_PUBKEY` variable). Building with those overlays locally needs the updater's private
+`TAURI_UPDATER_PUBKEY_<ENV>` variables). Building with those overlays locally needs the updater's private
 key to sign the packages; do not. A change of the updater or of the update commands is checked by
 `pnpm test` (`update.rs`, the merged configurations) and `pnpm test:bridge`/`test:contract` (the
 script with `updates` on).

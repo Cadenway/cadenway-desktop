@@ -1,10 +1,14 @@
 // Assets of a release, for release.yml: dependency-free, it reads and writes files and prints
 // names and versions only, never a signature or a key.
 //
-//   node release-assets.mjs config <out file>
-//     Writes the configuration the release adds to a build: the updater's public key
-//     (TAURI_UPDATER_PUBKEY) and, on Windows, the sign command of Azure Artifact Signing
-//     (SIGNTOOL, ARTIFACT_SIGNING_DLIB, ARTIFACT_SIGNING_METADATA).
+//   node release-assets.mjs check-keys
+//     Fails unless both environments' updater public keys (TAURI_UPDATER_PUBKEY_<ENV>, and
+//     TAURI_UPDATER_NEXT_PUBKEY_<ENV> when set) are well formed and none is shared.
+//   node release-assets.mjs config <out file> <environment>
+//     Writes the configuration the release adds to a build of an environment: its updater public
+//     key (TAURI_UPDATER_PUBKEY_<ENV>, or TAURI_UPDATER_NEXT_PUBKEY_<ENV> during a rotation; both
+//     environments' keys are read, and they must differ) and, on Windows, the sign command of
+//     Azure Artifact Signing (SIGNTOOL, ARTIFACT_SIGNING_DLIB, ARTIFACT_SIGNING_METADATA).
 //   node release-assets.mjs signing-metadata <out file>
 //     Writes the metadata file of the Artifact Signing client (AZURE_ARTIFACT_SIGNING_ENDPOINT,
 //     _ACCOUNT, _PROFILE), which authenticates through the Azure CLI session only.
@@ -13,14 +17,20 @@
 //     fails unless each expected file is there exactly once.
 //   node release-assets.mjs manifest <dir> <environment> <version> <download base URL> <date>
 //     Writes update-<environment>.json, the updater manifest the Deploy workflow copies into
-//     cadenway-ops, after checking each updater signature names its file and the version.
+//     cadenway-ops, after verifying each updater signature of the environment against its
+//     current key (TAURI_UPDATER_PUBKEY_<ENV>) and that it names the version.
 //   node release-assets.mjs checksums <dir>
 //     Writes SHA256SUMS over every asset, in the format of `sha256sum --check`.
 //   node release-assets.mjs check <dir> <version>
 //     Fails unless the directory holds exactly the assets of a complete release.
-//   node release-assets.mjs check-names <version> <file>
-//     The same check on the asset names of a release, one per line.
-import { createHash } from 'node:crypto';
+//   node release-assets.mjs digests <dir> <out file>
+//     Writes the SHA-256 of every asset by name, which the upload and the publication compare.
+//   node release-assets.mjs verify-digests <dir> <digests file>
+//     Fails unless the directory holds exactly those files, byte for byte.
+//   node release-assets.mjs check-digests <version> <digests file> <assets file>
+//     Fails unless a release's assets, as the GitHub API lists them with their digest, are
+//     exactly those files.
+import { createHash, createPublicKey, verify } from 'node:crypto';
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -96,31 +106,89 @@ const EXCLUDED_CREDENTIALS = [
   'InteractiveBrowserCredential',
 ];
 
+/** The signature algorithms of minisign: `Ed` signs the file, `ED` its BLAKE2b-512 hash. */
+const SIGNATURE_ALGORITHMS = ['Ed', 'ED'];
+
 /**
- * Checks the updater's public key has the shape the Tauri CLI gives it: the base64 of a minisign
- * public key file. The key itself is never printed.
+ * The repository variables of an environment's updater keys: the public key of the key that signs
+ * its packages, and the next key a rotation embeds in the shells before signing with it.
  *
- * @param {string | undefined} pubkey
- * @returns {string} The key, trimmed.
+ * @param {string} environment
+ * @returns {{ current: string, next: string }}
  */
-export function updaterPublicKey(pubkey) {
-  const key = (pubkey ?? '').trim();
-  const lines = Buffer.from(key, 'base64').toString('utf8').split('\n');
-  if (key === '' || !lines[0]?.startsWith('untrusted comment: ') || !lines[1]?.startsWith('RW')) {
-    throw new Error('TAURI_UPDATER_PUBKEY is not a Tauri updater public key');
-  }
-  return key;
+export function keyVariables(environment) {
+  const suffix = environmentName(environment).toUpperCase();
+  return { current: `TAURI_UPDATER_PUBKEY_${suffix}`, next: `TAURI_UPDATER_NEXT_PUBKEY_${suffix}` };
 }
 
 /**
- * The configuration the release merges last into a build: the updater's public key, and on
- * Windows the command that signs each binary through Azure Artifact Signing.
+ * Reads a Tauri updater public key: the base64 of a minisign public key file, whose second line is
+ * the base64 of `Ed`, the 8-byte key ID and the 32-byte Ed25519 key. The key is never printed.
  *
- * @param {{ pubkey?: string, signtool?: string, dlib?: string, metadata?: string }} inputs
+ * @param {string | undefined} text
+ * @param {string} name The variable it comes from, for the error.
+ * @returns {{ text: string, id: Buffer, raw: Buffer, key: import('node:crypto').KeyObject }}
+ */
+export function publicKey(text, name) {
+  const encoded = (text ?? '').trim();
+  const lines = Buffer.from(encoded, 'base64')
+    .toString('utf8')
+    .split('\n')
+    .map((line) => line.replace(/\r$/, ''));
+  const raw = Buffer.from(lines[1] ?? '', 'base64');
+  if (
+    encoded === '' ||
+    !lines[0]?.startsWith('untrusted comment: ') ||
+    raw.length !== 42 ||
+    raw.subarray(0, 2).toString('latin1') !== 'Ed'
+  ) {
+    throw new Error(`${name} is not a Tauri updater public key`);
+  }
+  const x = raw.subarray(10).toString('base64url');
+  const key = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x }, format: 'jwk' });
+  return { text: encoded, id: raw.subarray(2, 10), raw: raw.subarray(10), key };
+}
+
+/**
+ * The updater keys of both environments, from the repository variables: each environment's
+ * current key and, during a rotation, its next one. The environments never share a key, so a
+ * production shell never installs a package signed for staging.
+ *
+ * @param {Record<string, string | undefined>} variables
+ * @returns {Record<string, { current: ReturnType<typeof publicKey>, next?: ReturnType<typeof publicKey> }>}
+ */
+export function updaterKeys(variables) {
+  const keys = {};
+  for (const environment of ENVIRONMENTS) {
+    const names = keyVariables(environment);
+    const current = publicKey(variables[names.current], names.current);
+    const nextText = (variables[names.next] ?? '').trim();
+    const next = nextText === '' ? undefined : publicKey(nextText, names.next);
+    if (next !== undefined && next.raw.equals(current.raw)) {
+      throw new Error(`${names.next} is the current key; leave it empty outside a rotation`);
+    }
+    keys[environment] = next === undefined ? { current } : { current, next };
+  }
+  const [staging, production] = ENVIRONMENTS.map((environment) =>
+    Object.values(keys[environment]).map((key) => key.raw),
+  );
+  if (staging.some((key) => production.some((other) => other.equals(key)))) {
+    throw new Error('staging and production must not share an updater key');
+  }
+  return keys;
+}
+
+/**
+ * The configuration the release merges last into a build: the updater public key of its
+ * environment (the next key during a rotation, so the following release may be signed with it),
+ * and on Windows the command that signs each binary through Azure Artifact Signing.
+ *
+ * @param {{ environment: string, keys: ReturnType<typeof updaterKeys>, signtool?: string, dlib?: string, metadata?: string }} inputs
  * @returns {object}
  */
-export function releaseConfig({ pubkey, signtool, dlib, metadata }) {
-  const config = { plugins: { updater: { pubkey: updaterPublicKey(pubkey) } } };
+export function releaseConfig({ environment, keys, signtool, dlib, metadata }) {
+  const own = keys[environmentName(environment)];
+  const config = { plugins: { updater: { pubkey: (own.next ?? own.current).text } } };
   const windows = [signtool, dlib, metadata];
   if (windows.some((value) => value !== undefined && value !== '')) {
     if (!windows.every((value) => value !== undefined && value !== '')) {
@@ -135,7 +203,6 @@ export function releaseConfig({ pubkey, signtool, dlib, metadata }) {
   }
   return config;
 }
-
 /**
  * The metadata file of the Artifact Signing client: the account and certificate profile, and the
  * Azure CLI session of azure/login (OpenID Connect) as the only credential.
@@ -270,42 +337,97 @@ export function collect(bundleDir, outDir, environment, version, platform) {
 }
 
 /**
- * Reads an updater signature (the base64 of a minisign signature file) and the fields of its
- * trusted comment, which the signature covers.
+ * Reads the lines of an updater signature: the base64 of a minisign signature file.
  *
  * @param {string} signature The content of a `.sig` file.
- * @returns {Record<string, string>} The trusted comment's fields.
+ * @returns {{ encoded: string, comment: string, encodedGlobal: string }}
  */
-export function trustedFields(signature) {
-  const text = Buffer.from(signature.trim(), 'base64').toString('utf8');
-  const lines = text.split('\n');
-  const comment = lines.find((line) => line.startsWith('trusted comment: '));
-  if (!lines[0]?.startsWith('untrusted comment: ') || comment === undefined || lines.length < 4) {
+function signatureLines(signature) {
+  const prefix = 'trusted comment: ';
+  const [untrusted, encoded, trusted, encodedGlobal] = Buffer.from(signature.trim(), 'base64')
+    .toString('utf8')
+    .split('\n')
+    .map((line) => line.replace(/\r$/, ''));
+  if (
+    !untrusted?.startsWith('untrusted comment: ') ||
+    encoded === undefined ||
+    !trusted?.startsWith(prefix) ||
+    encodedGlobal === undefined
+  ) {
     throw new Error('not an updater signature');
   }
+  return { encoded, comment: trusted.slice(prefix.length), encodedGlobal };
+}
+
+/**
+ * The fields of a trusted comment (`timestamp:…\tfile:…\tversion:…`).
+ *
+ * @param {string} comment
+ * @returns {Record<string, string>}
+ */
+function fieldsOf(comment) {
   return Object.fromEntries(
-    comment
-      .slice('trusted comment: '.length)
-      .split('\t')
-      .map((field) => {
-        const colon = field.indexOf(':');
-        return colon < 0 ? [field, ''] : [field.slice(0, colon), field.slice(colon + 1)];
-      }),
+    comment.split('\t').map((field) => {
+      const colon = field.indexOf(':');
+      return colon < 0 ? [field, ''] : [field.slice(0, colon), field.slice(colon + 1)];
+    }),
   );
 }
 
 /**
- * The updater manifest of an environment, with each platform's package URL and signature. Each
- * signature must name the version: the shell requires it (`requireSignedVersion`).
+ * Reads the fields of an updater signature's trusted comment, without verifying it.
+ *
+ * @param {string} signature The content of a `.sig` file.
+ * @returns {Record<string, string>}
+ */
+export function trustedFields(signature) {
+  return fieldsOf(signatureLines(signature).comment);
+}
+
+/**
+ * Verifies an updater signature of a file as the updater does: the key ID, the Ed25519 signature
+ * of the file (of its BLAKE2b-512 hash for an `ED` signature), then the global signature over that
+ * signature and the trusted comment. Answers the trusted comment's fields.
+ *
+ * @param {Buffer} data The signed file.
+ * @param {string} signature The content of its `.sig` file.
+ * @param {ReturnType<typeof publicKey>} key
+ * @returns {Record<string, string>}
+ */
+export function verifySignature(data, signature, key) {
+  const { encoded, comment, encodedGlobal } = signatureLines(signature);
+  const raw = Buffer.from(encoded, 'base64');
+  const global = Buffer.from(encodedGlobal, 'base64');
+  const algorithm = raw.subarray(0, 2).toString('latin1');
+  if (raw.length !== 74 || global.length !== 64 || !SIGNATURE_ALGORITHMS.includes(algorithm)) {
+    throw new Error('not an updater signature');
+  }
+  if (!raw.subarray(2, 10).equals(key.id)) throw new Error('signed with another key');
+  const signed = raw.subarray(10);
+  const message = algorithm === 'ED' ? createHash('blake2b512').update(data).digest() : data;
+  if (!verify(null, message, key.key, signed)) {
+    throw new Error('the signature does not match the file');
+  }
+  if (!verify(null, Buffer.concat([signed, Buffer.from(comment, 'utf8')]), key.key, global)) {
+    throw new Error('the trusted comment is not signed');
+  }
+  return fieldsOf(comment);
+}
+
+/**
+ * The updater manifest of an environment, with each platform's package URL and signature. Every
+ * updater signature of the environment is verified against the public key of the key that signs
+ * it, and must name the version: the shell requires it (`requireSignedVersion`).
  *
  * @param {string} dir The release assets.
  * @param {string} environment
  * @param {string} version
  * @param {string} baseUrl The release's download URL, ending with `/`.
  * @param {string} date The publication date, RFC 3339.
+ * @param {ReturnType<typeof publicKey>} key The environment's current key.
  * @returns {object} The manifest.
  */
-export function manifest(dir, environment, version, baseUrl, date) {
+export function manifest(dir, environment, version, baseUrl, date, key) {
   const base = new URL(baseUrl);
   if (base.protocol !== 'https:' || !base.pathname.endsWith('/')) {
     throw new Error('the download base must be an https URL ending with /');
@@ -314,19 +436,25 @@ export function manifest(dir, environment, version, baseUrl, date) {
   const platforms = {};
   for (const files of Object.values(PLATFORMS)) {
     for (const file of files) {
-      if (file.updater === undefined) continue;
+      if (file.updater === undefined && file.signed !== true) continue;
       const name = assetName(environment, version, file.name);
       const signature = readFileSync(join(dir, `${name}.sig`), 'utf8').trim();
-      const fields = trustedFields(signature);
+      let fields;
+      try {
+        fields = verifySignature(readFileSync(join(dir, name)), signature, key);
+      } catch (error) {
+        throw new Error(`${name}: ${error instanceof Error ? error.message : String(error)}`);
+      }
       if (fields.version !== version) {
         throw new Error(`${name}: the signature does not name version ${version}`);
       }
-      platforms[file.updater] = { signature, url: new URL(name, base).href };
+      if (file.updater !== undefined) {
+        platforms[file.updater] = { signature, url: new URL(name, base).href };
+      }
     }
   }
   return { version: releaseVersion(version), pub_date: date, platforms };
 }
-
 /**
  * The SHA256SUMS of the files of a directory, sorted by name, without the sums and their
  * signature.
@@ -378,24 +506,101 @@ export function checkNames(names, version) {
 }
 
 /**
+ * The SHA-256 of every file of a directory, by name: what the release must hold, byte for byte.
+ *
+ * @param {string} dir
+ * @returns {Record<string, string>}
+ */
+export function digests(dir) {
+  return Object.fromEntries(
+    readdirSync(dir)
+      .sort()
+      .map((name) => [
+        name,
+        createHash('sha256')
+          .update(readFileSync(join(dir, name)))
+          .digest('hex'),
+      ]),
+  );
+}
+
+/**
+ * Fails unless two digest maps name the same files with the same digests.
+ *
+ * @param {Record<string, string>} actual
+ * @param {Record<string, string>} expected
+ * @param {string} where What `actual` describes, for the error.
+ */
+function sameDigests(actual, expected, where) {
+  const names = [...new Set([...Object.keys(actual), ...Object.keys(expected)])].sort();
+  const differing = names.filter((name) => actual[name] !== expected[name]);
+  if (differing.length > 0) {
+    throw new Error(`${where} differs from the assembled release: [${differing.join(', ')}]`);
+  }
+}
+
+/**
+ * Fails unless a directory holds exactly the files of a digest map, byte for byte.
+ *
+ * @param {string} dir
+ * @param {Record<string, string>} expected
+ */
+export function verifyDigests(dir, expected) {
+  sameDigests(digests(dir), expected, 'the directory');
+}
+
+/**
+ * Fails unless a GitHub release holds exactly the assembled assets: its assets as the API lists
+ * them (`name`, and `digest` as `sha256:<hex>`) against the digest map of the assembly.
+ *
+ * @param {string} version
+ * @param {Record<string, string>} expected
+ * @param {{ name: string, digest: string }[]} assets
+ */
+export function checkDigests(version, expected, assets) {
+  checkNames(Object.keys(expected), version);
+  checkNames(
+    assets.map((asset) => asset.name),
+    version,
+  );
+  const actual = Object.fromEntries(
+    assets.map(({ name, digest }) => [
+      name,
+      typeof digest === 'string' && digest.startsWith('sha256:') ? digest.slice(7) : '',
+    ]),
+  );
+  sameDigests(actual, expected, 'the release');
+}
+
+/**
  * Runs one command.
  *
  * @param {string[]} args
  */
 function main([command, ...args]) {
+  const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
   switch (command) {
     case 'config': {
-      const [out] = args;
+      const [out, environment] = args;
       const config = releaseConfig({
-        pubkey: process.env.TAURI_UPDATER_PUBKEY,
+        environment,
+        keys: updaterKeys(process.env),
         signtool: process.env.SIGNTOOL,
         dlib: process.env.ARTIFACT_SIGNING_DLIB,
         metadata: process.env.ARTIFACT_SIGNING_METADATA,
       });
       writeFileSync(out, `${JSON.stringify(config, null, 2)}\n`);
       console.log(
-        `release configuration${config.bundle === undefined ? '' : ' with Windows signing'}`,
+        `${environment} release configuration${config.bundle === undefined ? '' : ' with Windows signing'}`,
       );
+      break;
+    }
+    case 'check-keys': {
+      const keys = updaterKeys(process.env);
+      for (const environment of ENVIRONMENTS) {
+        const rotation = keys[environment].next === undefined ? '' : ', rotating to its next key';
+        console.log(`${environment}: updater key present${rotation}`);
+      }
       break;
     }
     case 'signing-metadata': {
@@ -409,15 +614,6 @@ function main([command, ...args]) {
       console.log('Artifact Signing metadata');
       break;
     }
-    case 'check-names': {
-      const [version, file] = args;
-      const names = readFileSync(file, 'utf8')
-        .split('\n')
-        .filter((name) => name !== '');
-      checkNames(names, version);
-      console.log(`complete release ${version}`);
-      break;
-    }
     case 'collect': {
       const [bundleDir, outDir, environment, version, platform] = args;
       for (const name of collect(bundleDir, outDir, environment, version, platform)) {
@@ -427,12 +623,13 @@ function main([command, ...args]) {
     }
     case 'manifest': {
       const [dir, environment, version, baseUrl, date] = args;
-      const content = manifest(dir, environment, version, baseUrl, date);
+      const key = updaterKeys(process.env)[environmentName(environment)].current;
+      const content = manifest(dir, environment, version, baseUrl, date, key);
       writeFileSync(
         join(dir, `update-${environment}.json`),
         `${JSON.stringify(content, null, 2)}\n`,
       );
-      console.log(`update-${environment}.json: ${version}`);
+      console.log(`update-${environment}.json: ${version}, signatures verified`);
       break;
     }
     case 'checksums': {
@@ -447,13 +644,30 @@ function main([command, ...args]) {
       console.log(`complete release ${version}`);
       break;
     }
+    case 'digests': {
+      const [dir, out] = args;
+      writeFileSync(out, `${JSON.stringify(digests(dir), null, 2)}\n`);
+      console.log('release digests');
+      break;
+    }
+    case 'verify-digests': {
+      const [dir, file] = args;
+      verifyDigests(dir, readJson(file));
+      console.log('the assets are the assembled ones');
+      break;
+    }
+    case 'check-digests': {
+      const [version, expected, assets] = args;
+      checkDigests(version, readJson(expected), readJson(assets));
+      console.log(`release ${version} holds exactly the assembled assets`);
+      break;
+    }
     default:
       throw new Error(
-        'usage: release-assets.mjs config|signing-metadata|collect|manifest|checksums|check|check-names ...',
+        'usage: release-assets.mjs check-keys|config|signing-metadata|collect|manifest|checksums|check|digests|verify-digests|check-digests ...',
       );
   }
 }
-
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   try {
     main(process.argv.slice(2));

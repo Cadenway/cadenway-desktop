@@ -1,11 +1,13 @@
 // The assets of a release (release-assets.mjs), on files made up in a temporary directory: no
-// build, no key. `pnpm test:release`.
+// build. The updater keys are drawn by the test at run time and never leave it. `pnpm test:release`.
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import {
   ENVIRONMENTS,
@@ -13,15 +15,22 @@ import {
   assetName,
   buildAssets,
   check,
+  checkDigests,
   checkNames,
   checksums,
   collect,
+  digests,
+  keyVariables,
   manifest,
+  publicKey,
   releaseAssets,
   releaseConfig,
   signingMetadata,
   TIMESTAMP_URL,
   trustedFields,
+  updaterKeys,
+  verifyDigests,
+  verifySignature,
 } from './release-assets.mjs';
 
 const VERSION = '1.4.0';
@@ -40,17 +49,49 @@ function directory() {
   return dir;
 }
 
-/** The content of a `.sig` file whose trusted comment carries these fields; no real signature. */
-function signature(fields) {
+const base64 = (text) => Buffer.from(text, 'utf8').toString('base64');
+
+/** An updater key pair drawn for this run, and its public key as Tauri prints it. */
+function updaterKey() {
+  const { privateKey, publicKey: key } = generateKeyPairSync('ed25519');
+  const id = randomBytes(8);
+  const raw = Buffer.from(key.export({ format: 'jwk' }).x, 'base64url');
+  const line = Buffer.concat([Buffer.from('Ed', 'latin1'), id, raw]).toString('base64');
+  return {
+    privateKey,
+    id,
+    text: base64(`untrusted comment: minisign public key: ${id.toString('hex')}\n${line}\n`),
+  };
+}
+
+const KEYS = { staging: updaterKey(), production: updaterKey() };
+const NEXT = updaterKey();
+
+/** The repository variables of the two environments' keys. */
+function variables(overrides = {}) {
+  return {
+    TAURI_UPDATER_PUBKEY_STAGING: KEYS.staging.text,
+    TAURI_UPDATER_PUBKEY_PRODUCTION: KEYS.production.text,
+    ...overrides,
+  };
+}
+
+/** A `.sig` file as the Tauri CLI writes it: a prehashed minisign signature with these fields. */
+function signature(data, fields, key, algorithm = 'ED') {
+  const message = algorithm === 'ED' ? createHash('blake2b512').update(data).digest() : data;
+  const signed = sign(null, message, key.privateKey);
   const comment = Object.entries(fields)
-    .map(([key, value]) => `${key}:${value}`)
+    .map(([name, value]) => `${name}:${value}`)
     .join('\t');
-  const text = `untrusted comment: signature from tauri secret key\nRUQ=\ntrusted comment: ${comment}\nAAA=\n`;
-  return Buffer.from(text, 'utf8').toString('base64');
+  const global = sign(null, Buffer.concat([signed, Buffer.from(comment)]), key.privateKey);
+  const line = Buffer.concat([Buffer.from(algorithm, 'latin1'), key.id, signed]).toString('base64');
+  return base64(
+    `untrusted comment: signature from tauri secret key\n${line}\ntrusted comment: ${comment}\n${global.toString('base64')}\n`,
+  );
 }
 
 /** A bundle directory as Tauri leaves it for a platform, with the names it gives. */
-function bundle(platform, version = VERSION, signedVersion = version) {
+function bundle(platform, key, version = VERSION, signedVersion = version) {
   const dir = directory();
   const names = {
     dmg: `Cadenway_${version}_aarch64.dmg`,
@@ -65,12 +106,11 @@ function bundle(platform, version = VERSION, signedVersion = version) {
     const folder = join(dir, file.folder);
     mkdirSync(folder, { recursive: true });
     const name = names[file.folder];
-    writeFileSync(join(folder, name), `${platform} ${file.folder}`);
+    const content = Buffer.from(`${platform} ${file.folder} ${randomBytes(4).toString('hex')}`);
+    writeFileSync(join(folder, name), content);
     if (file.updater !== undefined || file.signed === true) {
-      writeFileSync(
-        join(folder, `${name}.sig`),
-        signature({ timestamp: '1765620000', file: name, version: signedVersion }),
-      );
+      const fields = { timestamp: '1765620000', file: name, version: signedVersion };
+      writeFileSync(join(folder, `${name}.sig`), signature(content, fields, key));
     }
   }
   // What the release leaves out: the macOS application folder and the bundler's extras.
@@ -78,17 +118,20 @@ function bundle(platform, version = VERSION, signedVersion = version) {
   return dir;
 }
 
-/** Every build of a release, collected into one directory. */
-function release(signedVersion = VERSION) {
+/** Every build of a release, each environment signed with its own key, in one directory. */
+function release(signedVersion = VERSION, keys = KEYS) {
   const dir = directory();
   for (const environment of ENVIRONMENTS) {
     for (const platform of Object.keys(PLATFORMS)) {
-      collect(bundle(platform, VERSION, signedVersion), dir, environment, VERSION, platform);
+      const built = bundle(platform, keys[environment], VERSION, signedVersion);
+      collect(built, dir, environment, VERSION, platform);
     }
   }
   return dir;
 }
 
+/** The current public key of an environment, as the release reads it. */
+const currentKey = (environment) => updaterKeys(variables())[environment].current;
 test('names each asset after its environment, version and platform', () => {
   assert.equal(
     assetName('production', VERSION, 'windows-x86_64-setup.exe'),
@@ -118,36 +161,44 @@ test('a release holds every package of both environments, the manifests and the 
 
 test('collects one build under the release names, and only what it expects', () => {
   const out = directory();
-  const written = collect(bundle('macos-aarch64'), out, 'staging', VERSION, 'macos-aarch64');
+  const written = collect(
+    bundle('macos-aarch64', KEYS.staging),
+    out,
+    'staging',
+    VERSION,
+    'macos-aarch64',
+  );
   assert.deepEqual(written, buildAssets('staging', VERSION, 'macos-aarch64'));
   assert.deepEqual(readdirSync(out).sort(), [...written].sort());
 });
 
 test('refuses a build that misses a package or a signature, or made two', () => {
-  const missing = bundle('linux-x86_64');
+  const missing = bundle('linux-x86_64', KEYS.staging);
   rmSync(join(missing, 'rpm'), { recursive: true });
   assert.throws(
     () => collect(missing, directory(), 'staging', VERSION, 'linux-x86_64'),
     /rpm: the build made no such bundle/,
   );
-  const unsigned = bundle('windows-x86_64');
+  const unsigned = bundle('windows-x86_64', KEYS.staging);
   rmSync(join(unsigned, 'nsis', `Cadenway_${VERSION}_x64-setup.exe.sig`));
   assert.throws(
     () => collect(unsigned, directory(), 'staging', VERSION, 'windows-x86_64'),
     /no updater signature/,
   );
-  const twice = bundle('linux-x86_64');
+  const twice = bundle('linux-x86_64', KEYS.staging);
   writeFileSync(join(twice, 'deb', 'Cadenway_1.3.0_amd64.deb'), 'stale');
   assert.throws(
     () => collect(twice, directory(), 'staging', VERSION, 'linux-x86_64'),
     /expected one \*\.deb, found 2/,
   );
-  assert.throws(() => collect(bundle('linux-x86_64'), directory(), 'staging', VERSION, 'linux'));
+  assert.throws(() =>
+    collect(bundle('linux-x86_64', KEYS.staging), directory(), 'staging', VERSION, 'linux'),
+  );
 });
 
-test('writes each environment manifest from the signatures, which must name the version', () => {
+test('writes each environment manifest from signatures verified against its own key', () => {
   const dir = release();
-  const production = manifest(dir, 'production', VERSION, BASE, DATE);
+  const production = manifest(dir, 'production', VERSION, BASE, DATE, currentKey('production'));
   assert.equal(production.version, VERSION);
   assert.equal(production.pub_date, DATE);
   assert.deepEqual(Object.keys(production.platforms).sort(), [
@@ -159,23 +210,48 @@ test('writes each environment manifest from the signatures, which must name the 
   const windows = production.platforms['windows-x86_64'];
   assert.equal(windows.url, `${BASE}cadenway-desktop-production-1.4.0-windows-x86_64-setup.exe`);
   assert.equal(trustedFields(windows.signature).version, VERSION);
-  const staging = manifest(dir, 'staging', VERSION, BASE, DATE);
+  const staging = manifest(dir, 'staging', VERSION, BASE, DATE, currentKey('staging'));
   assert.ok(staging.platforms['linux-x86_64'].url.endsWith('staging-1.4.0-linux-x86_64.AppImage'));
+  // A staging package is not a production one: the other environment's key refuses it.
   assert.throws(
-    () => manifest(release('1.3.0'), 'staging', VERSION, BASE, DATE),
+    () => manifest(dir, 'production', VERSION, BASE, DATE, currentKey('staging')),
+    /signed with another key/,
+  );
+  assert.throws(
+    () => manifest(release('1.3.0'), 'staging', VERSION, BASE, DATE, currentKey('staging')),
     /version 1\.4\.0/,
   );
-  assert.throws(() => manifest(dir, 'staging', VERSION, 'http://example.com/', DATE), /https/);
-  assert.throws(() => manifest(dir, 'staging', VERSION, BASE, 'yesterday'), /date/);
+  const key = currentKey('staging');
+  assert.throws(() => manifest(dir, 'staging', VERSION, 'http://example.com/', DATE, key), /https/);
+  assert.throws(() => manifest(dir, 'staging', VERSION, BASE, 'yesterday', key), /date/);
 });
 
-test('reads only updater signatures', () => {
-  assert.throws(() => trustedFields(Buffer.from('hello').toString('base64')), /signature/);
-  assert.deepEqual(trustedFields(signature({ timestamp: '1', file: 'a b', version: '2.0.0' })), {
-    timestamp: '1',
-    file: 'a b',
-    version: '2.0.0',
-  });
+test('refuses a package whose bytes, signature or trusted comment changed', () => {
+  const key = currentKey('staging');
+  const data = Buffer.from('the package');
+  const fields = { timestamp: '1765620000', file: 'package', version: VERSION };
+  const good = signature(data, fields, KEYS.staging);
+  assert.deepEqual(verifySignature(data, good, key), fields);
+  // The legacy algorithm signs the file itself; the updater accepts both.
+  assert.deepEqual(verifySignature(data, signature(data, fields, KEYS.staging, 'Ed'), key), fields);
+  assert.throws(() => verifySignature(Buffer.from('another package'), good, key), /does not match/);
+  // The same signature with another version in its trusted comment.
+  const lines = Buffer.from(good, 'base64').toString('utf8').split('\n');
+  lines[2] = lines[2].replace(`version:${VERSION}`, 'version:9.9.9');
+  assert.throws(
+    () => verifySignature(data, base64(lines.join('\n')), key),
+    /trusted comment is not signed/,
+  );
+  // Signed by another key that claims the expected key ID.
+  const forged = signature(data, fields, { ...KEYS.production, id: KEYS.staging.id });
+  assert.throws(() => verifySignature(data, forged, key), /does not match/);
+  assert.throws(() => verifySignature(data, base64('hello'), key), /signature/);
+});
+
+test('reads the trusted comment of an updater signature', () => {
+  const fields = { timestamp: '1', file: 'a b', version: '2.0.0' };
+  assert.deepEqual(trustedFields(signature(Buffer.from('x'), fields, KEYS.staging)), fields);
+  assert.throws(() => trustedFields(base64('hello')), /signature/);
 });
 
 test('sums every asset but the sums themselves, as sha256sum checks them', () => {
@@ -187,34 +263,90 @@ test('sums every asset but the sums themselves, as sha256sum checks them', () =>
   assert.equal(checksums(dir), `${sha('a')}  a.dmg\n${sha('b')}  b.deb\n`);
 });
 
-test('a release is complete only with exactly its assets', () => {
+/** A complete release directory: builds, manifests, sums and a stand-in for their signature. */
+function completeRelease() {
   const dir = release();
   for (const environment of ENVIRONMENTS) {
-    writeFileSync(
-      join(dir, `update-${environment}.json`),
-      JSON.stringify(manifest(dir, environment, VERSION, BASE, DATE)),
-    );
+    const content = manifest(dir, environment, VERSION, BASE, DATE, currentKey(environment));
+    writeFileSync(join(dir, `update-${environment}.json`), JSON.stringify(content));
   }
   writeFileSync(join(dir, 'SHA256SUMS'), checksums(dir));
+  writeFileSync(join(dir, 'SHA256SUMS.asc'), 'signature');
+  return dir;
+}
+
+test('a release is complete only with exactly its assets', () => {
+  const dir = completeRelease();
+  check(dir, VERSION);
+  rmSync(join(dir, 'SHA256SUMS.asc'));
   assert.throws(() => check(dir, VERSION), /missing \[SHA256SUMS\.asc\]/);
   writeFileSync(join(dir, 'SHA256SUMS.asc'), 'signature');
-  check(dir, VERSION);
   writeFileSync(join(dir, 'notes.txt'), 'extra');
   assert.throws(() => check(dir, VERSION), /extra \[notes\.txt\]/);
 });
 
-/** Text shaped like a Tauri updater public key, as the checks read it; not a key. */
-const PUBKEY = Buffer.from(
-  'untrusted comment: minisign public key: TEST\nRWTEST-placeholder-not-a-key\n',
-  'utf8',
-).toString('base64');
-
-test('adds the updater public key to every build, and Windows signing where asked', () => {
-  assert.deepEqual(releaseConfig({ pubkey: ` ${PUBKEY}\n` }), {
-    plugins: { updater: { pubkey: PUBKEY } },
+test('each build embeds its own environment key, the next one during a rotation', () => {
+  const keys = updaterKeys(variables());
+  const staging = releaseConfig({ environment: 'staging', keys });
+  const production = releaseConfig({ environment: 'production', keys });
+  assert.deepEqual(staging, { plugins: { updater: { pubkey: KEYS.staging.text } } });
+  assert.deepEqual(production, { plugins: { updater: { pubkey: KEYS.production.text } } });
+  assert.ok(!JSON.stringify(production).includes(KEYS.staging.text));
+  assert.ok(!JSON.stringify(staging).includes(KEYS.production.text));
+  // A rotation: the shells embed the next key, the packages are still signed with the current.
+  const rotating = updaterKeys(variables({ TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION: NEXT.text }));
+  const next = releaseConfig({ environment: 'production', keys: rotating });
+  assert.equal(next.plugins.updater.pubkey, NEXT.text);
+  assert.equal(rotating.production.current.text, KEYS.production.text);
+  assert.equal(
+    releaseConfig({ environment: 'staging', keys: rotating }).plugins.updater.pubkey,
+    KEYS.staging.text,
+  );
+  assert.throws(() => releaseConfig({ environment: 'preview', keys }), /environment/);
+  assert.deepEqual(keyVariables('production'), {
+    current: 'TAURI_UPDATER_PUBKEY_PRODUCTION',
+    next: 'TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION',
   });
+});
+
+test('refuses missing, malformed or shared updater keys', () => {
+  for (const value of [
+    undefined,
+    '',
+    '   ',
+    'not base64 of a key',
+    base64('untrusted comment: x\nRW\n'),
+  ]) {
+    assert.throws(
+      () => updaterKeys(variables({ TAURI_UPDATER_PUBKEY_STAGING: value })),
+      /TAURI_UPDATER_PUBKEY_STAGING is not/,
+      String(value),
+    );
+  }
+  assert.throws(
+    () => updaterKeys(variables({ TAURI_UPDATER_PUBKEY_PRODUCTION: KEYS.staging.text })),
+    /must not share/,
+  );
+  assert.throws(
+    () => updaterKeys(variables({ TAURI_UPDATER_NEXT_PUBKEY_STAGING: KEYS.production.text })),
+    /must not share/,
+  );
+  assert.throws(
+    () => updaterKeys(variables({ TAURI_UPDATER_NEXT_PUBKEY_STAGING: KEYS.staging.text })),
+    /leave it empty/,
+  );
+  assert.throws(
+    () => updaterKeys(variables({ TAURI_UPDATER_NEXT_PUBKEY_STAGING: 'garbage' })),
+    /TAURI_UPDATER_NEXT_PUBKEY_STAGING is not/,
+  );
+  assert.equal(publicKey(` ${KEYS.staging.text}\n`, 'KEY').text, KEYS.staging.text);
+});
+
+test('adds the Windows sign command of Artifact Signing where asked', () => {
+  const keys = updaterKeys(variables());
   const windows = releaseConfig({
-    pubkey: PUBKEY,
+    environment: 'production',
+    keys,
     signtool: 'C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.26100.0\\x64\\signtool.exe',
     dlib: 'D:\\a\\_temp\\signing\\bin\\x64\\Azure.CodeSigning.Dlib.dll',
     metadata: 'D:\\a\\_temp\\signing\\metadata.json',
@@ -234,16 +366,10 @@ test('adds the updater public key to every build, and Windows signing where aske
     'D:\\a\\_temp\\signing\\metadata.json',
     '%1',
   ]);
-  for (const pubkey of [
-    undefined,
-    '',
-    '   ',
-    'not base64 of a key',
-    Buffer.from('RW').toString('base64'),
-  ]) {
-    assert.throws(() => releaseConfig({ pubkey }), /TAURI_UPDATER_PUBKEY/, String(pubkey));
-  }
-  assert.throws(() => releaseConfig({ pubkey: PUBKEY, signtool: 'signtool.exe' }), /Windows/);
+  assert.throws(
+    () => releaseConfig({ environment: 'production', keys, signtool: 'signtool.exe' }),
+    /Windows/,
+  );
 });
 
 test('lets the Artifact Signing client use the Azure CLI session only', () => {
@@ -272,9 +398,75 @@ test('lets the Artifact Signing client use the Azure CLI session only', () => {
   );
 });
 
-test('checks the asset names of a published release the same way', () => {
+test('checks the asset names of a release', () => {
   const names = releaseAssets(VERSION);
   checkNames(names, VERSION);
   assert.throws(() => checkNames([...names, names[0]], VERSION), /duplicated/);
   assert.throws(() => checkNames(names.slice(1), VERSION), /missing/);
+});
+
+test('uploads and publishes only the bytes the assembly signed', () => {
+  const dir = completeRelease();
+  const expected = digests(dir);
+  assert.equal(
+    expected['SHA256SUMS'],
+    createHash('sha256')
+      .update(readFileSync(join(dir, 'SHA256SUMS')))
+      .digest('hex'),
+  );
+  verifyDigests(dir, expected);
+  // The release as the GitHub API lists it, each digest as `sha256:<hex>`.
+  const listed = Object.entries(expected).map(([name, digest]) => ({
+    name,
+    digest: `sha256:${digest}`,
+  }));
+  checkDigests(VERSION, expected, listed);
+  const [first] = listed;
+  const altered = [{ ...first, digest: `sha256:${'0'.repeat(64)}` }, ...listed.slice(1)];
+  assert.throws(() => checkDigests(VERSION, expected, altered), /differs/);
+  const unknown = [{ ...first, digest: null }, ...listed.slice(1)];
+  assert.throws(() => checkDigests(VERSION, expected, unknown), /differs/);
+  assert.throws(() => checkDigests(VERSION, expected, listed.slice(1)), /missing/);
+  // A file regenerated with other bytes is not the assembled one.
+  writeFileSync(join(dir, 'SHA256SUMS.asc'), 'another signature');
+  assert.throws(() => verifyDigests(dir, expected), /SHA256SUMS\.asc/);
+});
+
+test('the workflow commands read the keys and files they are given, and print no key', () => {
+  const script = fileURLToPath(new URL('./release-assets.mjs', import.meta.url));
+  const run = (args, env = {}) =>
+    spawnSync(process.execPath, [script, ...args], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, ...env },
+    });
+  const keys = run(['check-keys'], variables());
+  assert.equal(keys.status, 0, keys.stderr);
+  assert.ok(
+    !keys.stdout.includes(KEYS.staging.text) && !keys.stdout.includes(KEYS.production.text),
+  );
+  const shared = run(
+    ['check-keys'],
+    variables({ TAURI_UPDATER_PUBKEY_PRODUCTION: KEYS.staging.text }),
+  );
+  assert.equal(shared.status, 1);
+  assert.match(shared.stderr, /^::error::staging and production must not share/);
+  const out = join(directory(), 'release.conf.json');
+  const config = run(['config', out, 'production'], variables());
+  assert.equal(config.status, 0, config.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(out, 'utf8')), {
+    plugins: { updater: { pubkey: KEYS.production.text } },
+  });
+  const dir = completeRelease();
+  const file = join(directory(), 'release-digests.json');
+  assert.equal(run(['digests', dir, file]).status, 0);
+  assert.equal(run(['verify-digests', dir, file]).status, 0);
+  const listed = join(directory(), 'assets.json');
+  const assets = Object.entries(JSON.parse(readFileSync(file, 'utf8'))).map(([name, digest]) => ({
+    name,
+    digest: `sha256:${digest}`,
+  }));
+  writeFileSync(listed, JSON.stringify(assets));
+  assert.equal(run(['check-digests', VERSION, file, listed]).status, 0);
+  writeFileSync(listed, JSON.stringify(assets.slice(1)));
+  assert.equal(run(['check-digests', VERSION, file, listed]).status, 1);
 });

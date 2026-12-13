@@ -118,8 +118,9 @@ manifest into cadenway-ops, which serves it on `updates.<domain>`. How a release
   web application hides its update notice. The page hears of a ready update through
   `await_update`, which the script calls and the shell answers once an update other than the one
   the page last heard of is ready (at once when one already is, so a late listener hears of it
-  too), checking the caller again when it answers; the script passes on a `major.minor.patch`
-  version only, once to each listener.
+  too), or with `null` after ten minutes or once a reloaded page waits in its place, checking the
+  caller again when it answers; the script passes on a `major.minor.patch` version only, once to
+  each listener, and waits only while a listener is subscribed, one call at a time.
 - `update.rs` owns the updater of the release builds. It runs only when the build's configuration
   sets it up completely (a public key, `https:` endpoints, `requireSignedVersion`, no dangerous
   flag) and the package is one the updater replaces: the NSIS installer, the macOS application,
@@ -128,8 +129,12 @@ manifest into cadenway-ops, which serves it on `updates.<domain>`. How a release
   or when the page asks, one check or download at a time; it installs any release version that
   differs from its own, older ones included, because the feed is the desired state, so a deploy of
   an older version rolls back. The updater verifies the package against the public key built into
-  the shell and requires the signature to name the announced version. A downloaded update is
-  installed when the shell exits, or at once when the page asks to restart.
+  the shell (each environment has its own key) and requires the signature to name the announced
+  version. A downloaded update is installed when the shell exits, without starting it again, or at
+  once, restarting it, when the page asks to restart. The checks go on while it waits: a version
+  the feed withdraws (it announces the running version, or nothing) is dropped, so
+  `restartToUpdate` is refused and `checkForUpdates` answers `up-to-date`; another version
+  replaces it.
 - `notification.rs` owns `notify.show`: a title of 1 to 256 UTF-16 code units without control
   character, a body of at most 1,024 whose only control character is the line feed, and a path of
   at most 2,048 with a single leading `/`, no `\` and no control character; the `notify` command
@@ -210,8 +215,9 @@ false`). It shows nothing while the `notifications` setting is off. It keeps the
 - A release build never reads `CADENWAY_APP_URL`.
 - Only the release workflow builds an updater in: the repository holds no updater key, `pnpm dev`
   and the debug builds of CI have no `plugins.updater`, and the public key comes from the
-  `TAURI_UPDATER_PUBKEY` variable at build time. Each environment's build reads its own feed,
-  `updates.<domain>` of its `app.<domain>`, which a Rust test checks.
+  environment's `TAURI_UPDATER_PUBKEY_<ENV>` variable at build time; staging and production never
+  share a key, so a production shell refuses a staging package. Each environment's build reads its
+  own feed, `updates.<domain>` of its `app.<domain>`, which a Rust test checks.
 - The shell declares the oldest web application its bridge works with, `cadenway.requires-webapp`
   in `package.json` (0.4.0, the first release with the update port); the Deploy workflow will
   refuse an environment whose web application is older.

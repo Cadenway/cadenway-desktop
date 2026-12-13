@@ -13,8 +13,10 @@ paths:
 - The build matrix covers Linux, Windows and macOS: a change that compiles on one system only is
   not done. Debug builds without bundles run on pull requests; installers, signing and publication
   belong to the release workflow alone.
-- Signing material (Apple and Windows certificates, the updater key) lives in the `release`
-  environment and reaches a step only through `env:`. A workflow never prints or uploads it.
+- Signing material (Apple certificates, each environment's updater key) lives in the `release`
+  environment, and the Windows signing (the Azure federated credential, which only its jobs may
+  use with `id-token: write`) in `release-windows-signing`; it reaches a step only through `env:`.
+  A workflow never prints or uploads it.
 - A workflow that writes to another repository (offering a version through `cadenway-ops`) uses the
   organization GitHub App token inside a protected environment, never a personal token.
 - Keep the code of conduct, security policy and issue and PR templates aligned by submitting

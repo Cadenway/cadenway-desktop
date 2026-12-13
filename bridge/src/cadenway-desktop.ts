@@ -19,9 +19,10 @@
  * The update capabilities (`update.on-ready`, `update.restart`, `update.check`) and their methods
  * exist only when the shell says it updates itself (`updates`, the release workflow's builds).
  * `onUpdateReady` listens through `await_update`, which the shell answers once an update other
- * than the last one announced is ready, at once when one already is: each listener hears of each
- * ready version once, a listener added after the announcement included, and only a
- * `major.minor.patch` version is passed on.
+ * than the last one announced is ready, at once when one already is, or with `null` at its
+ * deadline: each listener hears of each ready version once, a listener added after the
+ * announcement included, and only a `major.minor.patch` version is passed on. The script waits
+ * only while a listener is subscribed, one call at a time.
  *
  * The global is frozen, non-writable and non-configurable, so a later script cannot replace a
  * method. The bridge grows by additions only: a new method comes with its own capability name.
@@ -158,10 +159,23 @@ declare const __CADENWAY_DESKTOP_CONFIG__: BridgeConfig;
       : null;
   };
 
-  /** The listeners of `onUpdateReady`, the version last announced and whether one waits for it. */
+  /** The listeners of `onUpdateReady`, the version last announced and whether a wait runs. */
   const listeners: UpdateListener[] = [];
   let announced: string | null = null;
   let waiting = false;
+
+  /** Drops an unsubscribed listener; written without the page's `Array.prototype`. */
+  const remove = (entry: UpdateListener): void => {
+    let kept = 0;
+    for (let index = 0; index < listeners.length; index += 1) {
+      const other = listeners[index];
+      if (other !== undefined && other !== entry) {
+        listeners[kept] = other;
+        kept += 1;
+      }
+    }
+    listeners.length = kept;
+  };
 
   /** Tells a listener about the version announced, once. */
   const tell = (entry: UpdateListener): void => {
@@ -174,26 +188,30 @@ declare const __CADENWAY_DESKTOP_CONFIG__: BridgeConfig;
     }
   };
 
-  /** Waits for each update the shell announces, until it refuses or answers out of shape. */
+  /**
+   * Waits for each update the shell announces while someone listens. The shell answers `null` when
+   * nothing new is ready before its deadline, and the script then asks again only if a listener is
+   * left; it stops when the shell refuses or answers out of shape.
+   */
   const waitForUpdates = async (): Promise<void> => {
     waiting = true;
-    for (;;) {
-      let version: string | null;
+    while (listeners.length > 0) {
+      let answer: unknown;
       try {
-        version = versionOf(await call('await_update', { seen: announced }));
+        answer = await call('await_update', { seen: announced });
       } catch {
-        version = null;
+        break;
       }
-      if (version === null || version === announced) {
-        waiting = false;
-        return;
-      }
+      if (answer === null) continue;
+      const version = versionOf(answer);
+      if (version === null || version === announced) break;
       announced = version;
       for (let index = 0; index < listeners.length; index += 1) {
         const entry = listeners[index];
         if (entry !== undefined) tell(entry);
       }
     }
+    waiting = false;
   };
 
   /** The update methods, in the builds that update themselves. */
@@ -217,6 +235,7 @@ declare const __CADENWAY_DESKTOP_CONFIG__: BridgeConfig;
       if (!waiting) void waitForUpdates();
       return (): void => {
         entry.active = false;
+        remove(entry);
       };
     },
     /** Installs the downloaded update and restarts the shell. */

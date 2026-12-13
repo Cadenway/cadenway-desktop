@@ -462,7 +462,6 @@ test('onUpdateReady passes on only a major.minor.patch version and stops on a re
     { version: 2 },
     { version: `2.0.${'1'.repeat(40)}` },
     '2.0.0',
-    null,
   ]) {
     const shell = announcing();
     const page = await loadPage({ updates: true, respond: shell.respond });
@@ -488,6 +487,75 @@ test('onUpdateReady passes on only a major.minor.patch version and stops on a re
   assert.equal(shell.waits.length, 2);
 });
 
+test('onUpdateReady asks again after the deadline of the shell only while someone listens', async () => {
+  const shell = announcing();
+  const page = await loadPage({ updates: true, respond: shell.respond });
+  const bridge = bridgeOf(page) as UpdatingBridge;
+  const stop = bridge.onUpdateReady(() => undefined);
+  await settle();
+  // `null`: nothing new before the deadline; the listener is still there, so it asks again.
+  shell.waits[0]?.resolve(null);
+  await settle();
+  assert.equal(shell.waits.length, 2);
+  assert.equal(shell.waits[1]?.seen, null);
+  // Nobody listens any more: the wait under way ends the loop.
+  stop();
+  shell.waits[1]?.resolve(null);
+  await settle();
+  assert.equal(shell.waits.length, 2);
+});
+
+test('onUpdateReady keeps one wait for any number of subscriptions and drops the old ones', async () => {
+  const shell = announcing();
+  const page = await loadPage({ updates: true, respond: shell.respond });
+  const bridge = bridgeOf(page) as UpdatingBridge;
+  const dropped = recorder();
+  for (let round = 0; round < 50; round += 1) {
+    const stop = bridge.onUpdateReady(dropped.listener);
+    stop();
+    stop();
+  }
+  await settle();
+  assert.equal(shell.waits.length, 1, 'a single wait for every subscription');
+  // A listener that subscribes while that wait is under way is served by it.
+  const kept = recorder();
+  bridge.onUpdateReady(kept.listener);
+  await settle();
+  assert.equal(shell.waits.length, 1);
+  shell.waits[0]?.resolve({ version: '2.1.0' });
+  await settle();
+  assert.deepEqual(dropped.heard, [], 'an unsubscribed listener hears nothing');
+  assert.deepEqual(kept.heard, [{ version: '2.1.0' }]);
+  assert.equal(shell.waits.length, 2);
+  assert.equal(shell.waits[1]?.seen, '2.1.0');
+});
+
+test('a reloaded page hears of an update already ready once, and waits on with the feed unchanged', async () => {
+  // The first document heard of 2.0.0, then the page reloads: a new document, a new script.
+  const before = announcing();
+  const first = await loadPage({ updates: true, respond: before.respond });
+  (bridgeOf(first) as UpdatingBridge).onUpdateReady(() => undefined);
+  await settle();
+  before.waits[0]?.resolve({ version: '2.0.0' });
+  await settle();
+  const shell = announcing();
+  const page = await loadPage({ updates: true, respond: shell.respond });
+  const listener = recorder();
+  (bridgeOf(page) as UpdatingBridge).onUpdateReady(listener.listener);
+  await settle();
+  // The new document has seen nothing: the shell answers the ready update at once.
+  assert.equal(shell.waits[0]?.seen, null);
+  shell.waits[0]?.resolve({ version: '2.0.0' });
+  await settle();
+  // The feed has not changed: the deadline passes, the script asks again, nobody hears twice.
+  shell.waits[1]?.resolve(null);
+  await settle();
+  assert.deepEqual(listener.heard, [{ version: '2.0.0' }]);
+  assert.deepEqual(
+    shell.waits.map((wait) => wait.seen),
+    [null, '2.0.0', '2.0.0'],
+  );
+});
 test('onUpdateReady refuses what is not a listener and survives a throwing one', async () => {
   const shell = announcing();
   const page = await loadPage({ updates: true, respond: shell.respond });

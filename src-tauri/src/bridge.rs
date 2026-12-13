@@ -51,7 +51,7 @@ use crate::navigation::{external_address, has_credentials};
 use crate::notification::{self, Notice, Shown};
 use crate::preferences::{self, Answer, Patch, Settings, System, WriteError};
 use crate::target::AppTarget;
-use crate::update::{self, Announced, Check, Seen, Updates};
+use crate::update::{self, Announced, Check, Moment, Seen, Updates};
 
 /// The compiled init script, from `bridge/src/cadenway-desktop.ts` (`pnpm build:bridge`).
 const SCRIPT: &str = include_str!("../../bridge/dist/cadenway-desktop.js");
@@ -318,7 +318,7 @@ pub async fn check_for_updates(
 }
 
 /// `restartToUpdate`: installs the downloaded update and restarts the shell; refused when none is
-/// ready.
+/// ready, the feed having withdrawn it included.
 #[tauri::command(async)]
 pub fn restart_to_update(
     app: AppHandle,
@@ -330,15 +330,17 @@ pub fn restart_to_update(
 ) -> Result<(), BridgeError> {
     check_caller(&window, &target, &bridge_token, &token)?;
     let pending = enabled_updates(&updates)?.take_ready().ok_or(BridgeError::Refused)?;
-    if !pending.install() {
+    if !pending.install(Moment::Restart) {
         return Err(BridgeError::Failed);
     }
     app.restart()
 }
 
 /// What `onUpdateReady` listens with: answers `{ version }` once an update other than `seen` (the
-/// version the page already announced, or `null`) is ready, at once when one already is. The
-/// caller is checked again when it answers: a window that left the application gets nothing.
+/// version the page already announced, or `null`) is ready, at once when one already is; `null`
+/// after [`update::WAIT_LIMIT`], or once a reloaded page waits in its place, so the script asks
+/// again only while it has listeners. The caller is checked again when it answers: a window that
+/// left the application gets nothing.
 #[tauri::command]
 pub async fn await_update(
     window: WebviewWindow,
@@ -347,13 +349,12 @@ pub async fn await_update(
     updates: State<'_, Updates>,
     seen: Value,
     token: String,
-) -> Result<Announced, BridgeError> {
+) -> Result<Option<Announced>, BridgeError> {
     check_caller(&window, &target, &bridge_token, &token)?;
     let seen = Seen::parse(&seen).ok_or(BridgeError::Refused)?;
-    let version =
-        enabled_updates(&updates)?.next_ready(&seen).await.ok_or(BridgeError::Unavailable)?;
+    let ready = enabled_updates(&updates)?.next_ready(&seen, update::WAIT_LIMIT).await;
     check_caller(&window, &target, &bridge_token, &token)?;
-    Ok(Announced { version })
+    Ok(ready.map(|version| Announced { version }))
 }
 
 #[cfg(test)]

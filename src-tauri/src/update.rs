@@ -1,8 +1,9 @@
 //! Updates of the shell itself, in the builds the release workflow makes.
 //!
 //! The release workflow adds the updater's configuration to the staging and production builds
-//! (`tauri.updater.conf.json`, `tauri.production.updater.conf.json`, and the public key of the
-//! `TAURI_UPDATER_PUBKEY` repository variable); `pnpm dev`, the debug builds of CI and any local
+//! (`tauri.updater.conf.json`, `tauri.production.updater.conf.json`, and the environment's own
+//! public key, from the `TAURI_UPDATER_PUBKEY_<ENV>` repository variables: staging and production
+//! never share a key); `pnpm dev`, the debug builds of CI and any local
 //! build have none, so they register no updater and offer no update capability ([`is_configured`]).
 //! A package that a system manager or an administrator updates (`.deb`, `.rpm`, MSI) has none
 //! either ([`replaces`]).
@@ -15,11 +16,16 @@
 //! download against the public key built into the shell, and the signature must carry the version
 //! the feed announces (`requireSignedVersion`): a feed cannot pair a version number with another
 //! release's package. A downloaded update waits: it is installed when the shell exits
-//! ([`install_on_exit`]) or when the page asks to restart (`restartToUpdate`), and announced to the
-//! page once per version ([`Updates::next_ready`]).
+//! ([`install_on_exit`], without starting it again) or when the page asks to restart
+//! (`restartToUpdate`), and announced to the page once per version ([`Updates::next_ready`]).
+//! The checks go on while it waits: when the feed withdraws it (it announces this shell's own
+//! version, or nothing), the package is dropped, `restartToUpdate` is refused and
+//! `checkForUpdates` answers `up-to-date`; when the feed announces another version, that one is
+//! downloaded in its place ([`Phase::answer`]). The page's waiting call ends with nothing after
+//! [`WAIT_LIMIT`], or as soon as a reloaded page waits in its place.
 
 use std::cmp::Ordering;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use semver::Version;
@@ -42,6 +48,10 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Longest download of a package, on a slow connection.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Longest wait of the page's call for a ready update; it then answers nothing and the page asks
+/// again if it still listens.
+pub const WAIT_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 /// Longest version text the page may send back (`999999999.999999999.999999999` is 29).
 const VERSION_LENGTH: usize = 32;
@@ -154,64 +164,112 @@ pub struct Announced {
     pub version: String,
 }
 
-/// Where the updater stands; `P` is the downloaded package.
-#[derive(Debug)]
-enum Phase<P> {
-    /// Nothing under way.
-    Idle,
-    /// A check or a download is under way.
-    Busy,
-    /// A package is downloaded and verified.
-    Ready { pending: P },
+/// What the feed answered a check with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Feed<'a> {
+    /// It could not be read, or its answer was refused.
+    Unreadable,
+    /// It announces this shell's own version, or nothing to install.
+    Nothing,
+    /// It announces this other release.
+    Offers(&'a str),
 }
 
-/// What a check may do when it starts.
+/// What a check does once the feed answered.
 #[derive(Debug, PartialEq, Eq)]
-enum Start {
-    /// Ask the feed.
-    Check,
-    /// Another check or a download is under way.
-    Busy,
-    /// A package already waits for a restart.
-    Ready,
+enum Next {
+    /// The check is over, with this outcome.
+    Done(Check),
+    /// Download the version the feed offers.
+    Download,
+}
+
+/// Where the updater stands; `P` is the downloaded package.
+#[derive(Debug)]
+struct Phase<P> {
+    /// A check, or the download it started, is under way.
+    busy: bool,
+    /// The package downloaded and verified, with its version.
+    ready: Option<(String, P)>,
 }
 
 impl<P> Phase<P> {
-    /// Starts a check unless one is under way or a package waits.
-    fn start(&mut self) -> Start {
-        match self {
-            Self::Idle => {
-                *self = Self::Busy;
-                Start::Check
+    const fn new() -> Self {
+        Self { busy: false, ready: None }
+    }
+
+    /// Starts a check unless one is under way. A waiting package does not stop it: the feed may
+    /// have withdrawn or replaced that version since.
+    fn start(&mut self) -> bool {
+        !std::mem::replace(&mut self.busy, true)
+    }
+
+    /// What a check that could not start answers.
+    fn under_way(&self) -> Check {
+        if self.ready.is_some() { Check::Ready } else { Check::Downloading }
+    }
+
+    /// Applies the feed's answer. The feed is the desired state: a package it no longer announces
+    /// is dropped, one it still announces is kept, and another version replaces it.
+    fn answer(&mut self, feed: Feed<'_>) -> Next {
+        match feed {
+            Feed::Unreadable => {
+                self.busy = false;
+                Next::Done(if self.ready.is_some() { Check::Ready } else { Check::Unavailable })
             }
-            Self::Busy => Start::Busy,
-            Self::Ready { .. } => Start::Ready,
+            Feed::Nothing => {
+                self.busy = false;
+                self.ready = None;
+                Next::Done(Check::UpToDate)
+            }
+            Feed::Offers(version) if self.version() == Some(version) => {
+                self.busy = false;
+                Next::Done(Check::Ready)
+            }
+            Feed::Offers(_) => {
+                self.ready = None;
+                Next::Download
+            }
         }
     }
 
-    /// Ends a check or a download that brought nothing to install.
-    fn settle(&mut self) {
-        if matches!(self, Self::Busy) {
-            *self = Self::Idle;
+    /// Keeps the package the download under way brought.
+    fn downloaded(&mut self, version: String, pending: P) {
+        if std::mem::replace(&mut self.busy, false) {
+            self.ready = Some((version, pending));
         }
     }
 
-    /// Keeps the package a download brought.
-    fn ready(&mut self, pending: P) {
-        if matches!(self, Self::Busy) {
-            *self = Self::Ready { pending };
-        }
+    /// Ends a download that brought nothing.
+    fn failed(&mut self) {
+        self.busy = false;
     }
 
     /// Takes the waiting package, once.
     fn take(&mut self) -> Option<P> {
-        match std::mem::replace(self, Self::Idle) {
-            Self::Ready { pending } => Some(pending),
-            other => {
-                *self = other;
-                None
-            }
-        }
+        self.ready.take().map(|(_, pending)| pending)
+    }
+
+    /// The version of the waiting package.
+    fn version(&self) -> Option<&str> {
+        self.ready.as_ref().map(|(version, _)| version.as_str())
+    }
+}
+
+/// When a downloaded update is installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moment {
+    /// The shell quits: the next launch runs the new version, nothing starts now.
+    Exit,
+    /// The page asked to restart into the new version.
+    Restart,
+}
+
+impl Moment {
+    /// Whether the Windows installer starts the shell again once it is done; on macOS and Linux
+    /// the shell restarts itself after a restart only.
+    const fn relaunches(self) -> bool {
+        matches!(self, Self::Restart)
     }
 }
 
@@ -222,24 +280,33 @@ pub struct Pending {
 }
 
 impl Pending {
-    /// Installs the package; on Windows the installer then ends the process. The updater verifies
-    /// the bytes against the public key again first.
-    pub fn install(self) -> bool {
-        self.update.install(&self.bytes).is_ok()
+    /// Installs the package; on Windows the installer then ends the process, and starts the shell
+    /// again only for a [`Moment::Restart`]. The updater verifies the bytes against the public key
+    /// again first.
+    pub fn install(self, moment: Moment) -> bool {
+        self.update.restart_after_install(moment.relaunches()).install(&self.bytes).is_ok()
     }
 }
 
-/// The updater's state in the application; disabled in builds without an updater.
-pub struct Updates {
-    enabled: bool,
-    phase: Mutex<Phase<Pending>>,
-    announced: watch::Sender<Option<String>>,
+/// What the page's waiting call watches: the version of the waiting package, and which call is
+/// the latest, since one document waits at a time and a reloaded page replaces the previous one.
+#[derive(Debug, Default)]
+struct Watched {
+    ready: Option<String>,
+    wait: u64,
 }
 
-impl Updates {
+/// The updater's state in the application; disabled in builds without an updater.
+pub struct Updates<P = Pending> {
+    enabled: bool,
+    phase: Mutex<Phase<P>>,
+    watched: watch::Sender<Watched>,
+}
+
+impl<P> Updates<P> {
     /// The state of a build with (`enabled`) or without an updater.
     pub fn new(enabled: bool) -> Self {
-        Self { enabled, phase: Mutex::new(Phase::Idle), announced: watch::Sender::new(None) }
+        Self { enabled, phase: Mutex::new(Phase::new()), watched: watch::Sender::default() }
     }
 
     /// Whether this build updates itself.
@@ -247,25 +314,47 @@ impl Updates {
         self.enabled
     }
 
-    fn lock(&self) -> MutexGuard<'_, Phase<Pending>> {
-        self.phase.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Changes the phase, then tells the waiting call which package waits now.
+    fn change<T>(&self, apply: impl FnOnce(&mut Phase<P>) -> T) -> T {
+        let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        let outcome = apply(&mut phase);
+        let ready = phase.version().map(str::to_owned);
+        drop(phase);
+        self.watched.send_if_modified(|watched| {
+            let changed = watched.ready != ready;
+            watched.ready = ready;
+            changed
+        });
+        outcome
     }
 
     /// Takes the waiting package to install it, once.
-    pub fn take_ready(&self) -> Option<Pending> {
-        self.lock().take()
+    pub fn take_ready(&self) -> Option<P> {
+        self.change(Phase::take)
     }
 
-    /// Waits for a ready update other than the one the page has seen, and answers its version;
-    /// answers at once when one is already ready, so a page that subscribes late still hears of it.
-    pub async fn next_ready(&self, seen: &Seen) -> Option<String> {
-        let mut receiver = self.announced.subscribe();
+    /// Waits for a ready update other than the one the page has seen, and answers its version; at
+    /// once when one is already ready, so a page that subscribes late still hears of it. Answers
+    /// `None` at the `limit`, or as soon as a newer call (a reloaded page) replaces this one.
+    pub async fn next_ready(&self, seen: &Seen, limit: Duration) -> Option<String> {
+        let mut wait = 0;
+        self.watched.send_modify(|watched| {
+            watched.wait = watched.wait.wrapping_add(1);
+            wait = watched.wait;
+        });
+        let mut receiver = self.watched.subscribe();
         let seen = seen.version();
-        let found = receiver
-            .wait_for(|ready| ready.as_deref().is_some_and(|version| Some(version) != seen))
-            .await
-            .ok()?;
-        found.clone()
+        let found = tokio::time::timeout(
+            limit,
+            receiver.wait_for(|watched| {
+                watched.wait != wait
+                    || watched.ready.as_deref().is_some_and(|version| Some(version) != seen)
+            }),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if found.wait == wait { found.ready.clone() } else { None }
     }
 }
 
@@ -280,29 +369,29 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
-/// Asks the feed for the desired version; when it differs, downloads it in the background.
+/// Asks the feed for the desired version, a package already waiting included; when it differs
+/// from this shell's and from the waiting one, downloads it in the background.
 pub async fn check<R: Runtime>(app: &AppHandle<R>) -> Check {
     let Some(updates) = app.try_state::<Updates>() else { return Check::Unavailable };
     if !updates.is_enabled() {
         return Check::Unavailable;
     }
-    match updates.lock().start() {
-        Start::Check => {}
-        Start::Busy => return Check::Downloading,
-        Start::Ready => return Check::Ready,
+    if let Some(under_way) = updates.change(|phase| (!phase.start()).then(|| phase.under_way())) {
+        return under_way;
     }
-    match find(app).await {
-        None => {
-            updates.lock().settle();
-            Check::Unavailable
-        }
-        Some(None) => {
-            updates.lock().settle();
-            Check::UpToDate
-        }
-        Some(Some(update)) => {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move { download(&app, update).await });
+    let found = find(app).await;
+    let feed = match &found {
+        None => Feed::Unreadable,
+        Some(None) => Feed::Nothing,
+        Some(Some(update)) => Feed::Offers(&update.version),
+    };
+    match updates.change(|phase| phase.answer(feed)) {
+        Next::Done(outcome) => outcome,
+        Next::Download => {
+            if let Some(Some(update)) = found {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move { download(&app, update).await });
+            }
             Check::Downloading
         }
     }
@@ -330,23 +419,22 @@ async fn download<R: Runtime>(app: &AppHandle<R>, update: Update) {
     };
     match bytes {
         Some(Ok(bytes)) => {
-            updates.lock().ready(Pending { update, bytes });
-            updates.announced.send_replace(Some(version));
+            updates.change(|phase| phase.downloaded(version, Pending { update, bytes }));
         }
-        _ => updates.lock().settle(),
+        _ => updates.change(Phase::failed),
     }
 }
 
-/// Installs a waiting package as the shell exits: the next launch runs the new version.
+/// Installs a waiting package as the shell exits: the next launch runs the new version, and
+/// nothing starts the shell again now.
 pub fn install_on_exit<R: Runtime>(app: &AppHandle<R>) {
     if let Some(updates) = app.try_state::<Updates>()
         && let Some(pending) = updates.take_ready()
     {
         // Nothing is left to tell anyone: a package that does not install waits for the next check.
-        let _ = pending.install();
+        let _ = pending.install(Moment::Exit);
     }
 }
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -448,31 +536,77 @@ mod tests {
         }
     }
 
+    /// A phase whose check downloaded `version`.
+    fn ready(version: &str) -> Phase<&'static str> {
+        let mut phase = Phase::new();
+        assert!(phase.start());
+        assert_eq!(phase.answer(Feed::Offers(version)), Next::Download);
+        phase.downloaded(version.to_owned(), "package");
+        phase
+    }
+
     #[test]
     fn checks_and_downloads_one_at_a_time() {
-        let mut phase: Phase<&str> = Phase::Idle;
-        assert_eq!(phase.start(), Start::Check);
-        assert_eq!(phase.start(), Start::Busy, "a second check waits for the first");
-        assert_eq!(phase.take(), None);
-        phase.settle();
-        assert_eq!(phase.start(), Start::Check, "a check that found nothing frees the next one");
-        phase.ready("package");
-        assert_eq!(phase.start(), Start::Ready, "a ready package is not downloaded again");
-        phase.settle();
-        assert_eq!(phase.start(), Start::Ready, "a late failure does not drop the package");
+        let mut phase: Phase<&str> = Phase::new();
+        assert!(phase.start());
+        assert!(!phase.start(), "a second check waits for the first");
+        assert_eq!(phase.under_way(), Check::Downloading);
+        assert_eq!(phase.answer(Feed::Nothing), Next::Done(Check::UpToDate));
+        assert!(phase.start(), "a check that found nothing frees the next one");
+        assert_eq!(phase.answer(Feed::Offers("2.0.0")), Next::Download);
+        assert!(!phase.start(), "the download keeps the check's turn");
+        assert_eq!(phase.take(), None, "nothing installs before the download ends");
+        phase.downloaded("2.0.0".into(), "package");
+        assert_eq!(phase.version(), Some("2.0.0"));
+        assert!(phase.start(), "a waiting package does not stop the next check");
+        assert_eq!(phase.under_way(), Check::Ready);
+        assert_eq!(phase.answer(Feed::Offers("2.0.0")), Next::Done(Check::Ready));
+        assert!(phase.start());
+        assert_eq!(phase.answer(Feed::Unreadable), Next::Done(Check::Ready), "kept offline");
         assert_eq!(phase.take(), Some("package"));
         assert_eq!(phase.take(), None, "a package installs once");
-        assert_eq!(phase.start(), Start::Check);
+        assert!(phase.start());
+        assert_eq!(phase.answer(Feed::Unreadable), Next::Done(Check::Unavailable));
+    }
+
+    #[test]
+    fn drops_or_replaces_a_package_the_feed_no_longer_announces() {
+        // Withdrawn: the feed announces this shell's version again, or nothing.
+        let mut phase = ready("2.0.0");
+        assert!(phase.start());
+        assert_eq!(phase.answer(Feed::Nothing), Next::Done(Check::UpToDate));
+        assert_eq!(phase.version(), None);
+        assert_eq!(phase.take(), None, "a withdrawn package never installs");
+        // Replaced: another version is downloaded instead, and nothing waits meanwhile.
+        let mut phase = ready("2.0.0");
+        assert!(phase.start());
+        assert_eq!(phase.answer(Feed::Offers("1.9.0")), Next::Download);
+        assert_eq!(phase.version(), None);
+        phase.downloaded("1.9.0".into(), "older");
+        assert_eq!(phase.version(), Some("1.9.0"));
+        assert_eq!(phase.take(), Some("older"));
+        // A replacement that fails to download leaves nothing waiting.
+        let mut phase = ready("2.0.0");
+        assert!(phase.start());
+        assert_eq!(phase.answer(Feed::Offers("2.0.1")), Next::Download);
+        phase.failed();
+        assert_eq!(phase.version(), None);
+        assert!(phase.start());
     }
 
     #[test]
     fn keeps_a_package_only_from_a_download_under_way() {
-        let mut phase: Phase<&str> = Phase::Idle;
-        phase.ready("stray");
+        let mut phase: Phase<&str> = Phase::new();
+        phase.downloaded("2.0.0".into(), "stray");
         assert_eq!(phase.take(), None);
-        assert!(matches!(phase, Phase::Idle));
+        assert!(phase.start());
     }
 
+    #[test]
+    fn restarts_the_shell_only_when_the_page_asks() {
+        assert!(!Moment::Exit.relaunches(), "quitting with a ready update does not relaunch");
+        assert!(Moment::Restart.relaunches());
+    }
     #[test]
     fn answers_as_the_web_application_names_the_outcomes() {
         let answers: Vec<Value> =
@@ -490,21 +624,49 @@ mod tests {
 
     #[test]
     fn announces_each_ready_version_once_to_each_waiting_page() {
-        let updates = Updates::new(true);
+        const SHORT: Duration = Duration::from_millis(20);
+        const LONG: Duration = Duration::from_secs(60);
+        let updates: Updates<&str> = Updates::new(true);
+        let download = |version: &str| {
+            updates.change(|phase| {
+                assert!(phase.start());
+                assert_eq!(phase.answer(Feed::Offers(version)), Next::Download);
+                phase.downloaded(version.to_owned(), "package");
+            });
+        };
         tauri::async_runtime::block_on(async {
-            // Nothing ready: a page waits.
-            let waiting =
-                tokio::time::timeout(Duration::from_millis(20), updates.next_ready(&Seen::Nothing));
-            assert!(waiting.await.is_err());
-            updates.announced.send_replace(Some("2.0.0".into()));
+            // Nothing ready: the page's call ends at its limit with nothing.
+            assert_eq!(updates.next_ready(&Seen::Nothing, SHORT).await, None);
+            download("2.0.0");
             // A page that subscribes after the announcement still hears of it.
-            assert_eq!(updates.next_ready(&Seen::Nothing).await.as_deref(), Some("2.0.0"));
+            assert_eq!(updates.next_ready(&Seen::Nothing, LONG).await.as_deref(), Some("2.0.0"));
             // A page that has seen it waits for another one.
             let seen = Seen::Version("2.0.0".into());
-            let again = tokio::time::timeout(Duration::from_millis(20), updates.next_ready(&seen));
-            assert!(again.await.is_err());
-            updates.announced.send_replace(Some("1.9.0".into()));
-            assert_eq!(updates.next_ready(&seen).await.as_deref(), Some("1.9.0"));
+            assert_eq!(updates.next_ready(&seen, SHORT).await, None);
+            download("1.9.0");
+            assert_eq!(updates.next_ready(&seen, LONG).await.as_deref(), Some("1.9.0"));
+            // Withdrawn: nothing is announced any more.
+            updates.change(|phase| {
+                assert!(phase.start());
+                phase.answer(Feed::Nothing)
+            });
+            assert_eq!(updates.next_ready(&Seen::Nothing, SHORT).await, None);
+        });
+    }
+
+    #[test]
+    fn a_reloaded_page_replaces_the_previous_wait() {
+        let updates = std::sync::Arc::new(Updates::<&str>::new(true));
+        tauri::async_runtime::block_on(async {
+            let previous = tauri::async_runtime::spawn({
+                let updates = updates.clone();
+                async move { updates.next_ready(&Seen::Nothing, Duration::from_secs(60)).await }
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // The new document's call ends the previous document's at once, with nothing.
+            assert_eq!(updates.next_ready(&Seen::Nothing, Duration::from_millis(20)).await, None);
+            let ended = tokio::time::timeout(Duration::from_secs(5), previous).await;
+            assert!(matches!(ended, Ok(Ok(None))), "{ended:?}");
         });
     }
 }
