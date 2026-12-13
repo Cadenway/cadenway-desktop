@@ -1,3 +1,6 @@
+import type { DesktopNotification } from '../desktop-notification/desktop-notification.interface';
+import type { DesktopPreferences } from '../desktop-preferences/desktop-preferences.interface';
+import type { DesktopUpdate, DesktopUpdateCheck } from '../desktop-update/desktop-update.interface';
 import type { DesktopCapability } from './desktop-capability.type';
 
 /**
@@ -43,8 +46,9 @@ export interface DesktopSignInStart {
  * it only grows by additions, each new method guarded by its own capability, so an older shell
  * keeps working with a newer application and the reverse. In a browser the port is a no-op
  * (`isDesktop` false, no capability). Every method resolves or rejects, never throws; a method
- * whose capability is absent rejects, except `takeVerifier`, which resolves null. Later
- * deliveries add notifications, the badge and the update notice the same way.
+ * whose capability is absent rejects, except `takeVerifier`, which resolves null, and
+ * `onUpdateReady`, which then listens to nothing. Arguments are checked before they reach the
+ * shell and answers before they reach the application.
  */
 export interface DesktopBridge {
   // #region Properties
@@ -135,5 +139,91 @@ export interface DesktopBridge {
    * the capability.
    */
   openExternal(url: string): Promise<void>;
+
+  /**
+   * Method notify
+   *
+   * @description
+   * Shows a system notification (`notify.show`). A notification whose title, body or path breaks
+   * the rules of `DesktopNotification` is refused without reaching the shell.
+   *
+   * @param {DesktopNotification} notification - The title, body and application path.
+   * @returns {Promise<void>} Resolves once handed over; rejects for a refused notification or
+   * without the capability.
+   */
+  notify(notification: DesktopNotification): Promise<void>;
+
+  /**
+   * Method setBadge
+   *
+   * @description
+   * Shows a count on the application icon (`badge.set`); 0 clears it.
+   *
+   * @param {number} count - A non-negative safe integer.
+   * @returns {Promise<void>} Resolves once handed over; rejects for any other number or without the
+   * capability.
+   */
+  setBadge(count: number): Promise<void>;
+
+  /**
+   * Method getPreferences
+   *
+   * @description
+   * Reads the shell's settings (`preferences.read`). The answer is checked: the three required
+   * settings must be booleans, and an optional one too when present; unknown keys are dropped.
+   *
+   * @returns {Promise<DesktopPreferences>} The settings; rejects on a malformed answer or without
+   * the capability.
+   */
+  getPreferences(): Promise<DesktopPreferences>;
+
+  /**
+   * Method setPreferences
+   *
+   * @description
+   * Changes some of the shell's settings (`preferences.write`) and returns all of them as the shell
+   * now holds them, checked as `getPreferences` does. Only known keys with a boolean reach the
+   * shell; an empty or malformed change is refused.
+   *
+   * @param {Partial<DesktopPreferences>} patch - The settings to change.
+   * @returns {Promise<DesktopPreferences>} The settings after the change; rejects on a refused
+   * change, a malformed answer or without the capability.
+   */
+  setPreferences(patch: Partial<DesktopPreferences>): Promise<DesktopPreferences>;
+
+  /**
+   * Method onUpdateReady
+   *
+   * @description
+   * Listens for a downloaded update (`update.on-ready`). The listener only receives a well-formed
+   * version (`major.minor.patch`), and nothing once unsubscribed. The returned function
+   * unsubscribes; it may be called more than once and never throws, even when the shell's does.
+   * Without the capability, or when the shell refuses the listener, nothing is ever received.
+   *
+   * @param {(update: DesktopUpdate) => void} listener - Called with each ready update.
+   * @returns {() => void} The unsubscribe function.
+   */
+  onUpdateReady(listener: (update: DesktopUpdate) => void): () => void;
+
+  /**
+   * Method restartToUpdate
+   *
+   * @description
+   * Restarts the application to install the downloaded update (`update.restart`).
+   *
+   * @returns {Promise<void>} Resolves once handed over; rejects without the capability.
+   */
+  restartToUpdate(): Promise<void>;
+
+  /**
+   * Method checkForUpdates
+   *
+   * @description
+   * Asks the shell to look for a newer version (`update.check`). A shell failure or any answer but
+   * the four known ones reads as `unavailable`.
+   *
+   * @returns {Promise<DesktopUpdateCheck>} The outcome; rejects only without the capability.
+   */
+  checkForUpdates(): Promise<DesktopUpdateCheck>;
   // #endregion
 }

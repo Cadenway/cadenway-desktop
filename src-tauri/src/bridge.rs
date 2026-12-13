@@ -1,4 +1,4 @@
-//! The `window.cadenwayDesktop` bridge: its init script and the three commands behind it.
+//! The `window.cadenwayDesktop` bridge: its init script and the seven commands behind it.
 //!
 //! The web application owns the contract (`DesktopBridge` in cadenway-webapp,
 //! `src/app/core/desktop`); the shell implements version 1 of it in `bridge/src` and checks it
@@ -8,29 +8,40 @@
 //!
 //! - the remote-app capability of the build (`capabilities/remote-app*.json`, chosen by the
 //!   build's configuration) lets exactly the build's origin call exactly the `bridge` permission
-//!   set (`permissions/bridge.toml`): these three commands, nothing generic, no plugin;
+//!   set (`permissions/bridge.toml`): these seven commands, nothing generic, no plugin;
 //! - each command requires the launch's [`BridgeToken`], which only the init script of the top
 //!   frame holds, in its closure: a frame that reaches the IPC without that script (the Linux webview may
 //!   give frames the IPC) cannot call them;
 //! - each command checks again that it is called from the main window on that origin, with the
 //!   origin's own scheme (not `blob:` or another wrapper of it);
 //! - `take_verifier` answers only the completion page ([`is_completion_page`]);
-//! - the commands only start or finish a sign-in ([`Handoff`]) and open an `https:` or `mailto:`
-//!   address after [`external_address`] checked it, as the web application already did.
+//! - every argument is checked in Rust with the web application's own limits before anything
+//!   happens, and anything else is refused: the commands only start or finish a sign-in
+//!   ([`Handoff`]), open an `https:` or `mailto:` address after [`external_address`] checked it,
+//!   show a notification ([`Notice`]) whose click opens a path of the application, put a count on
+//!   the icon ([`parse_count`]), and read or change the shell's own settings ([`Patch`]).
+//!
+//! The update capabilities of the contract (`update.on-ready`, `update.restart`,
+//! `update.check`) are not offered yet: the web application then listens to nothing and hides
+//! them.
 //!
 //! A debug build pointed elsewhere by `CADENWAY_APP_URL` gets the same capability for that address
 //! at start-up ([`override_capability`]); a release build never does.
 
 use serde::Serialize;
+use serde_json::Value;
 use subtle::ConstantTimeEq;
 use tauri::ipc::CapabilityBuilder;
 use tauri::{AppHandle, Runtime, State, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
-use crate::deeplink::is_completion_page;
+use crate::badge::{Badge, parse_count};
+use crate::deeplink::{self, is_completion_page};
 use crate::handoff::{Handoff, SignInStart, random_secret};
 use crate::navigation::{external_address, has_credentials};
+use crate::notification::{self, Notice, Shown};
+use crate::preferences::{self, Answer, Patch, Settings, System, WriteError};
 use crate::target::AppTarget;
 
 /// The compiled init script, from `bridge/src/cadenway-desktop.ts` (`pnpm build:bridge`).
@@ -54,9 +65,11 @@ pub enum BridgeError {
     Forbidden,
     /// The sign-in could not start: the operating system's random generator failed.
     Unavailable,
-    /// The address may not leave the application.
+    /// An argument fails the web application's own checks, or names a setting this shell does
+    /// not offer; the address may not leave the application.
     Refused,
-    /// The system could not open the address.
+    /// The system could not do it: open the address, show the notification, draw the badge, or
+    /// apply or store a setting.
     Failed,
 }
 
@@ -181,11 +194,109 @@ pub fn open_external(
     app.opener().open_url(address, None::<&str>).map_err(|_| BridgeError::Failed)
 }
 
+/// `notify`: shows a system notification `{ title, body, path }`; a click opens its path in the
+/// window. Nothing is shown while the `notifications` setting is off. Run off the main thread, as
+/// the system's notification service may take a moment to answer.
+// A command receives each state and argument on its own; grouping them would hide what it reads.
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub fn notify(
+    app: AppHandle,
+    window: WebviewWindow,
+    target: State<'_, AppTarget>,
+    bridge_token: State<'_, BridgeToken>,
+    settings: State<'_, Settings>,
+    shown: State<'_, Shown>,
+    title: Value,
+    body: Value,
+    path: Value,
+    token: String,
+) -> Result<(), BridgeError> {
+    let page = check_caller(&window, &target, &bridge_token, &token)?;
+    let notice = Notice::parse(&title, &body, &path).ok_or(BridgeError::Refused)?;
+    // The same resolver opens the path at click time: a notification it could not open is refused.
+    let locale = deeplink::locale_of(Some(&page), &target);
+    deeplink::destination(&target, locale, &notice.path).ok_or(BridgeError::Refused)?;
+    if !settings.notifies() || notification::show(&app, &shown, notice) {
+        Ok(())
+    } else {
+        Err(BridgeError::Failed)
+    }
+}
+
+/// `setBadge`: puts an unread count on the application icon; 0 clears it. Kept but not shown
+/// while the `badge` setting is off.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn set_badge(
+    app: AppHandle,
+    window: WebviewWindow,
+    target: State<'_, AppTarget>,
+    bridge_token: State<'_, BridgeToken>,
+    settings: State<'_, Settings>,
+    badge: State<'_, Badge>,
+    count: Value,
+    token: String,
+) -> Result<(), BridgeError> {
+    check_caller(&window, &target, &bridge_token, &token)?;
+    let count = parse_count(&count).ok_or(BridgeError::Refused)?;
+    if badge.set(&app, count, settings.shows_badge()) { Ok(()) } else { Err(BridgeError::Failed) }
+}
+
+/// `getPreferences`: the settings in effect. Run off the main thread, as reading the login item
+/// asks the system.
+#[tauri::command(async)]
+pub fn get_preferences(
+    app: AppHandle,
+    window: WebviewWindow,
+    target: State<'_, AppTarget>,
+    bridge_token: State<'_, BridgeToken>,
+    settings: State<'_, Settings>,
+    token: String,
+) -> Result<Answer, BridgeError> {
+    check_caller(&window, &target, &bridge_token, &token)?;
+    Ok(preferences::read(&System::new(&app), &settings))
+}
+
+/// `setPreferences`: puts a change of settings in effect, stores it and answers the settings
+/// then in effect. Run off the main thread: on macOS the shortcut plugin waits for the main
+/// thread to register the combination.
+#[tauri::command(async)]
+pub fn set_preferences(
+    app: AppHandle,
+    window: WebviewWindow,
+    target: State<'_, AppTarget>,
+    bridge_token: State<'_, BridgeToken>,
+    settings: State<'_, Settings>,
+    patch: Value,
+    token: String,
+) -> Result<Answer, BridgeError> {
+    check_caller(&window, &target, &bridge_token, &token)?;
+    let patch = Patch::parse(&patch).ok_or(BridgeError::Refused)?;
+    let system = System::new(&app);
+    preferences::write(&system, &settings, &patch).map_err(|error| match error {
+        WriteError::Unavailable => BridgeError::Refused,
+        WriteError::Failed => BridgeError::Failed,
+    })?;
+    Ok(preferences::read(&system, &settings))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    /// The bridge's commands, in the order of `permissions/bridge.toml`.
+    const COMMANDS: [&str; 7] = [
+        "begin_sign_in",
+        "take_verifier",
+        "open_external",
+        "notify",
+        "set_badge",
+        "get_preferences",
+        "set_preferences",
+    ];
 
     fn target() -> AppTarget {
         AppTarget::parse("https://app.staging.cadenway.com/", false).unwrap()
@@ -257,10 +368,13 @@ mod tests {
     fn the_script_checks_its_origin_and_calls_only_the_bridge_commands() {
         assert!(SCRIPT.contains("location.origin !== config.origin"));
         assert!(SCRIPT.contains("delete config.token"));
-        for command in ["'begin_sign_in'", "'take_verifier'", "'open_external'"] {
-            assert!(SCRIPT.contains(command), "{command}");
+        for command in COMMANDS {
+            assert!(SCRIPT.contains(&format!("call('{command}'")), "{command}");
         }
-        assert_eq!(SCRIPT.matches("call('").count(), 3);
+        assert_eq!(SCRIPT.matches("call('").count(), COMMANDS.len());
+        for capability in ["'update.on-ready'", "'update.restart'", "'update.check'"] {
+            assert!(!SCRIPT.contains(capability), "{capability} is not offered yet");
+        }
     }
 
     #[test]
@@ -389,8 +503,17 @@ mod tests {
         }
         let set = include_str!("../permissions/bridge.toml");
         let granted = set.lines().find(|line| line.starts_with("permissions = ")).unwrap();
-        let expected = ["allow-begin-sign-in", "allow-take-verifier", "allow-open-external"];
+        let expected: Vec<String> =
+            COMMANDS.iter().map(|command| format!("allow-{}", command.replace('_', "-"))).collect();
         assert_eq!(granted, format!("permissions = {}", json!(expected)).replace(',', ", "));
+    }
+
+    #[test]
+    fn refuses_with_a_reason_the_bridge_can_read() {
+        let value = serde_json::to_value(BridgeError::Refused).unwrap();
+        assert_eq!(value, json!({ "reason": "refused" }));
+        let value = serde_json::to_value(BridgeError::Failed).unwrap();
+        assert_eq!(value, json!({ "reason": "failed" }));
     }
 
     #[test]

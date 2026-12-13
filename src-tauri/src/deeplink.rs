@@ -21,6 +21,11 @@
 //!   shows the offline page is kept ([`StartPage`]) and opened once the application loads, even
 //!   when the offline page is connecting at that very moment ([`route_open`], [`pending_after_load`]).
 //!
+//! A click on a notification and the tray's Inbox and Preferences open pages the same way, by a
+//! path below the locale segment ([`open_in_locale`]): in the locale the window shows (`/en/`,
+//! `/fr/`), English when it shows no page of the application. One resolver ([`destination`])
+//! turns such a path into the page, when a notification is accepted and when it is clicked.
+//!
 //! Anything else, any extra parameter, a repeated one or another scheme, is ignored. Any program
 //! of the computer can send these links, so nothing in them is trusted beyond these checks.
 
@@ -33,6 +38,7 @@ use url::Url;
 
 use crate::handoff::{Handoff, is_handoff_code, is_state_shaped};
 use crate::navigation::{has_credentials, is_local_page};
+use crate::notification::is_application_path;
 use crate::target::AppTarget;
 
 /// Configuration key, under `plugins`, of the deep-link plugin.
@@ -47,6 +53,12 @@ const COMPLETE_PATH: &str = "/auth/desktop/complete";
 
 /// Longest path an `open` link may ask for, in bytes: far above any page of the application.
 const MAX_OPEN_PATH_LENGTH: usize = 2_048;
+
+/// The locales the web application is built for, each served below its own segment.
+const LOCALES: [&str; 2] = ["en", "fr"];
+
+/// The locale of a page opened while the window shows no page of the application.
+const DEFAULT_LOCALE: &str = "en";
 
 /// The deep-link scheme of this build.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,10 +326,60 @@ fn complete_sign_in<R: Runtime>(app: &AppHandle<R>, target: &AppTarget, code: &s
 
 /// Shows a page of the application, or keeps it for when the offline page connects.
 fn open<R: Runtime>(app: &AppHandle<R>, target: &AppTarget, path: &str) {
+    if let Some(url) = open_url(target, path) {
+        show_page(app, url);
+    }
+}
+
+/// Shows a page of the application given by its path below the locale segment, in the locale the
+/// window shows: a notification's or the tray's, resolved by [`destination`]. A path it refuses
+/// only brings the window forward.
+pub fn open_in_locale<R: Runtime>(app: &AppHandle<R>, path: &str) {
+    let Some(target) = app.try_state::<AppTarget>() else { return };
+    let current = app.get_webview_window(crate::MAIN_WINDOW).and_then(|window| window.url().ok());
+    match destination(&target, locale_of(current.as_ref(), &target), path) {
+        Some(url) => show_page(app, url),
+        None => crate::focus_main_window(app),
+    }
+}
+
+/// The locale segment of the page the window shows: its first segment when it is one of the
+/// web application's locales on the application's origin, [`DEFAULT_LOCALE`] otherwise (the
+/// offline page, another site).
+pub fn locale_of(current: Option<&Url>, target: &AppTarget) -> &'static str {
+    let segment = current
+        .filter(|url| url.scheme() == target.url().scheme() && target.is_same_origin(url))
+        .and_then(|url| url.path_segments()?.next().map(str::to_owned));
+    LOCALES.into_iter().find(|locale| segment.as_deref() == Some(*locale)).unwrap_or(DEFAULT_LOCALE)
+}
+
+/// The page of an application path below a locale segment: the one resolver of a notification's
+/// path, when the shell accepts the notification and when it is clicked, and of the tray's pages.
+///
+/// The path is one the web application may send ([`is_application_path`]): its text is parsed as
+/// a URL path with its query (`/atelier-nord?task=CAD-482`), the parser percent-encoding spaces
+/// and other characters a URL cannot hold, after `/<locale>`. The result must stay on the
+/// application's origin, with its scheme and no credentials, and its normalized path must be
+/// `/<locale>` followed by the path's own normalized path: dot segments (`/../fr/home`,
+/// `/%2e%2e/`) that climb out of the path, and so out of the chosen locale, are refused whatever
+/// the locale, so a notification accepted in one locale opens in the other too.
+pub fn destination(target: &AppTarget, locale: &str, path: &str) -> Option<Url> {
+    if !is_application_path(path) || !LOCALES.contains(&locale) {
+        return None;
+    }
+    let own = target.url().join(path).ok()?;
+    let url = target.url().join(&format!("/{locale}{path}")).ok()?;
+    let in_locale = url.path() == format!("/{locale}{}", own.path());
+    let on_origin = url.scheme() == target.url().scheme() && target.is_same_origin(&url);
+    (on_origin && in_locale && !has_credentials(&url)).then_some(url)
+}
+
+/// Shows a checked page of the application, or keeps it for when the offline page connects;
+/// nothing while a sign-in waits for its completion page.
+fn show_page<R: Runtime>(app: &AppHandle<R>, url: Url) {
     if app.try_state::<Handoff>().is_some_and(|handoff| handoff.is_redeeming()) {
         return;
     }
-    let Some(url) = open_url(target, path) else { return };
     let Some(start) = app.try_state::<StartPage>() else { return };
     if let Some(window) = app.get_webview_window(crate::MAIN_WINDOW) {
         let shows_local_page = || window.url().is_ok_and(|current| is_local_page(&current));
@@ -598,6 +660,72 @@ mod tests {
         start.set(second.clone());
         start.restore(first);
         assert_eq!(start.take(), Some(second));
+    }
+
+    #[test]
+    fn reads_the_locale_the_window_shows() {
+        let locale = |value: &str| locale_of(Some(&page(value)), &target());
+        assert_eq!(locale("https://app.staging.cadenway.com/fr/atelier-nord"), "fr");
+        assert_eq!(locale("https://app.staging.cadenway.com/en/"), "en");
+        assert_eq!(locale("https://app.staging.cadenway.com/fr"), "fr");
+        // Anything but a locale of the application on its origin reads as the default.
+        for value in [
+            "https://app.staging.cadenway.com/",
+            "https://app.staging.cadenway.com/de/atelier-nord",
+            "https://app.staging.cadenway.com/french/",
+            "https://app.staging.cadenway.com/FR/",
+            "https://app.cadenway.com/fr/",
+            "http://app.staging.cadenway.com/fr/",
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/fr/index.html",
+        ] {
+            assert_eq!(locale(value), "en", "{value}");
+        }
+        assert_eq!(locale_of(None, &target()), "en");
+    }
+
+    #[test]
+    fn opens_a_path_below_the_locale_segment() {
+        let resolved = |locale: &str, path: &str| {
+            destination(&target(), locale, path).map(|url| url.as_str().to_owned())
+        };
+        let app = "https://app.staging.cadenway.com";
+        let opened = [
+            ("fr", "/atelier-nord?task=CAD-482", "/fr/atelier-nord?task=CAD-482"),
+            ("en", "/home", "/en/home"),
+            ("en", "/", "/en/"),
+            ("en", "/?task=CAD-1", "/en/?task=CAD-1"),
+            // Spaces and other characters a URL cannot hold are percent-encoded, in the path and
+            // in the query; existing escapes are kept as they are.
+            ("en", "/space here?q=a b", "/en/space%20here?q=a%20b"),
+            ("fr", "/café/équipe", "/fr/caf%C3%A9/%C3%A9quipe"),
+            ("en", "/a//b", "/en/a//b"),
+            ("en", "/%2F%2Fevil.example", "/en/%2F%2Fevil.example"),
+            ("en", "/a#section", "/en/a#section"),
+            ("en", "/a/./b/../c", "/en/a/c"),
+            ("fr", "/a/..", "/fr/"),
+        ];
+        for (locale, path, expected) in opened {
+            assert_eq!(resolved(locale, path), Some(format!("{app}{expected}")), "{path:?}");
+        }
+        // Not an application path, not a locale of the application, or a path whose dot segments
+        // leave the chosen locale.
+        for (locale, path) in [
+            ("en", ""),
+            ("en", "home"),
+            ("en", "//evil.example/"),
+            ("en", "/a\\b"),
+            ("en", "/a\nb"),
+            ("de", "/home"),
+            ("", "/home"),
+            ("en", "/../../fr/home"),
+            ("fr", "/../fr/home"),
+            ("en", "/.."),
+            ("fr", "/%2e%2e/en/home"),
+            ("en", "/./../evil"),
+        ] {
+            assert_eq!(resolved(locale, path), None, "{locale} {path:?}");
+        }
     }
 
     #[test]

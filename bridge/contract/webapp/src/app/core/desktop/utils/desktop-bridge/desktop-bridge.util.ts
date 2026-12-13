@@ -8,6 +8,21 @@ import type {
   DesktopSignInStart,
 } from '../../models/desktop-bridge/desktop-bridge.interface';
 import type { DesktopCapability } from '../../models/desktop-bridge/desktop-capability.type';
+import type { DesktopNotification } from '../../models/desktop-notification/desktop-notification.interface';
+import type { DesktopPreferences } from '../../models/desktop-preferences/desktop-preferences.interface';
+import type {
+  DesktopUpdate,
+  DesktopUpdateCheck,
+} from '../../models/desktop-update/desktop-update.interface';
+import {
+  desktopNotificationOf,
+  desktopPreferencesOf,
+  desktopPreferencesPatchOf,
+  desktopUpdateCheckOf,
+  desktopUpdateVersionOf,
+  isBadgeCount,
+  readProperty,
+} from '../desktop-answers/desktop-answers.util';
 import { externalUrlOf } from '../external-url/external-url.util';
 
 /**
@@ -46,21 +61,69 @@ function refusedAddress(): Promise<never> {
 }
 
 /**
- * Function readProperty
+ * Function refused
  *
  * @description
- * Reads a property of an untrusted object; a throwing getter reads as absent.
+ * The rejection of an argument that may not reach the shell, or of a malformed answer.
  *
- * @param {object} source - The object.
- * @param {string} name - The property name.
- * @returns {unknown} The value, or undefined.
+ * @param {string} message - What was refused.
+ * @returns {Error} The error.
  */
-function readProperty(source: object, name: string): unknown {
+function refused(message: string): Error {
+  return new Error(message);
+}
+
+/**
+ * Function listenNowhere
+ *
+ * @description
+ * The unsubscribe function of a listener that never receives anything.
+ */
+function listenNowhere(): void {
+  // Nothing was subscribed.
+}
+
+/**
+ * Function shellUpdateListener
+ *
+ * @description
+ * Hands a listener to the shell's `onUpdateReady`. The shell only sees a wrapper that checks each
+ * version and stops passing anything once unsubscribed. The returned function unsubscribes once,
+ * whatever the number of calls, and swallows a throwing shell unsubscribe; a shell that throws
+ * or answers anything but a function leaves nothing subscribed.
+ *
+ * @param {object} shell - The shell's global, the `this` of the call.
+ * @param {ShellMethod} method - The shell's `onUpdateReady`.
+ * @param {(update: DesktopUpdate) => void} listener - The application's listener.
+ * @returns {() => void} The unsubscribe function.
+ */
+function shellUpdateListener(
+  shell: object,
+  method: ShellMethod,
+  listener: (update: DesktopUpdate) => void,
+): () => void {
+  let active: boolean = true;
+  const relay: (update: unknown) => void = (update: unknown): void => {
+    if (!active) return;
+    const version: string | null = desktopUpdateVersionOf(update);
+    if (version !== null) listener({ version });
+  };
+  let stop: unknown;
   try {
-    return (source as Record<string, unknown>)[name];
+    stop = method.call(shell, relay);
   } catch {
-    return undefined;
+    stop = undefined;
   }
+  return (): void => {
+    if (!active) return;
+    active = false;
+    if (typeof stop !== 'function') return;
+    try {
+      (stop as () => unknown).call(undefined);
+    } catch {
+      // The shell's failure to unsubscribe changes nothing: the relay passes nothing more.
+    }
+  };
 }
 
 /**
@@ -83,8 +146,9 @@ async function callShell(shell: object, method: ShellMethod, ...args: unknown[])
  * Function browserBridge
  *
  * @description
- * The port in a browser: no capability, `beginSignIn` rejects, `takeVerifier` resolves null, and
- * `openExternal` opens an allowed address in a new tab without opener or referrer.
+ * The port in a browser: no capability, `takeVerifier` resolves null, `onUpdateReady` listens to
+ * nothing, `openExternal` opens an allowed address in a new tab without opener or referrer, and
+ * every other method rejects.
  *
  * @param {Window | null} view - The window that opens new tabs, or null without one.
  * @returns {DesktopBridge} The browser port.
@@ -103,6 +167,13 @@ export function browserBridge(view: Window | null): DesktopBridge {
       view?.open(allowed, '_blank', 'noopener,noreferrer');
       return Promise.resolve();
     },
+    notify: (): Promise<void> => unsupported('notify.show'),
+    setBadge: (): Promise<void> => unsupported('badge.set'),
+    getPreferences: (): Promise<DesktopPreferences> => unsupported('preferences.read'),
+    setPreferences: (): Promise<DesktopPreferences> => unsupported('preferences.write'),
+    onUpdateReady: (): (() => void) => listenNowhere,
+    restartToUpdate: (): Promise<void> => unsupported('update.restart'),
+    checkForUpdates: (): Promise<DesktopUpdateCheck> => unsupported('update.check'),
   });
 }
 
@@ -114,7 +185,8 @@ export function browserBridge(view: Window | null): DesktopBridge {
  * whose `capabilities` is an array of strings. Anything else is no bridge. A capability counts
  * when this version knows it and its method is a function, captured once, so later changes to the
  * global change nothing; unknown names are ignored. The returned port never hands the global out,
- * checks what each method answers and never calls anything but the three known methods.
+ * checks what it passes to each method and what each answers, and never calls anything but the
+ * methods of `DESKTOP_CAPABILITY_METHODS`.
  *
  * @param {unknown} candidate - The value of `window.cadenwayDesktop`.
  * @returns {DesktopBridge | null} The port, or null when the value is not a well-formed bridge.
@@ -177,6 +249,52 @@ export function desktopBridgeOf(candidate: unknown): DesktopBridge | null {
       if (allowed === null) return refusedAddress();
       await call('shell.open-external', allowed);
       return undefined;
+    },
+    notify: async (notification: DesktopNotification): Promise<void> => {
+      if (!methods.has('notify.show')) return unsupported('notify.show');
+      const checked: DesktopNotification | null = desktopNotificationOf(notification);
+      if (checked === null) throw refused('This notification cannot be shown.');
+      await call('notify.show', checked);
+      return undefined;
+    },
+    setBadge: async (count: number): Promise<void> => {
+      if (!methods.has('badge.set')) return unsupported('badge.set');
+      if (!isBadgeCount(count)) throw refused('The badge only shows a whole count.');
+      await call('badge.set', count);
+      return undefined;
+    },
+    getPreferences: async (): Promise<DesktopPreferences> => {
+      const preferences: DesktopPreferences | null = desktopPreferencesOf(
+        await call('preferences.read'),
+      );
+      if (preferences === null) throw refused('The desktop shell did not read its settings.');
+      return preferences;
+    },
+    setPreferences: async (patch: Partial<DesktopPreferences>): Promise<DesktopPreferences> => {
+      if (!methods.has('preferences.write')) return unsupported('preferences.write');
+      const change: Partial<DesktopPreferences> | null = desktopPreferencesPatchOf(patch);
+      if (change === null) throw refused('This change of settings cannot be sent.');
+      const preferences: DesktopPreferences | null = desktopPreferencesOf(
+        await call('preferences.write', change),
+      );
+      if (preferences === null) throw refused('The desktop shell did not confirm its settings.');
+      return preferences;
+    },
+    onUpdateReady: (listener: (update: DesktopUpdate) => void): (() => void) => {
+      const method: ShellMethod | undefined = methods.get('update.on-ready');
+      return method === undefined ? listenNowhere : shellUpdateListener(shell, method, listener);
+    },
+    restartToUpdate: async (): Promise<void> => {
+      await call('update.restart');
+      return undefined;
+    },
+    checkForUpdates: async (): Promise<DesktopUpdateCheck> => {
+      if (!methods.has('update.check')) return unsupported('update.check');
+      try {
+        return desktopUpdateCheckOf(await call('update.check'));
+      } catch {
+        return 'unavailable';
+      }
     },
   });
 }

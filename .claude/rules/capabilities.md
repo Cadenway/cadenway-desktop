@@ -14,15 +14,22 @@ paths:
   (`capabilities/offline-page.json`).
 - The web application is remote content and gets no capability, with one exception: the build's
   application origin, and only it, may call the shell's own bridge commands (`begin_sign_in`,
-  `take_verifier`, `open_external`), grouped in the `bridge` set of `permissions/bridge.toml`.
+  `take_verifier`, `open_external`, `notify`, `set_badge`, `get_preferences`, `set_preferences`),
+  grouped in the `bridge` set of `permissions/bridge.toml`.
   Only `capabilities/remote-app*.json` declare `remote` URLs: exactly the build's origin, the main
   window, `"local": false` and the `bridge` set alone; `app.security.capabilities` of each build
   enables its own file. No core or plugin permission reaches the page.
 - Each bridge command requires the launch's bridge token, which only the init script of the top
   frame holds, and checks again that the main window shows the application's origin with its own
   scheme; no command relies on the page origin as its sole protection, and none takes a URL, path
-  or command it passes on unchecked. `take_verifier` answers the completion page only. A new bridge method is a new command, added to the set, with the contract
-  of the web application first.
+  or command it passes on unchecked. `take_verifier` answers the completion page only. Every
+  argument is checked in Rust with the web application's own limits, and the shared cases of
+  `bridge/contract/desktop-arguments.json` or `external-urls.json` run against both sides. A new
+  bridge method is a new command, added to the set, with the contract of the web application first.
+- The notification, store, autostart and global shortcut plugins are driven from Rust only: no
+  capability grants any of their permissions, to any page. No plugin script runs in a page: the
+  notification plugin is registered through `notification::plugin`, without its
+  `window.Notification` shim, and a Rust test keeps it that way.
 - Never grant a `shell`, `fs`, `http`, `process` or `updater` permission to a page. Updates run from
   Rust; links open through the opener plugin from Rust, after the navigation decision.
 - Keep the content security policy of the bundled page strict (`'self'`, the IPC origins); a new

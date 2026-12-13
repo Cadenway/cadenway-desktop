@@ -73,8 +73,12 @@ export async function loadPage(options: PageOptions = {}): Promise<Page> {
   const respond: Respond = options.respond ?? ((): undefined => undefined);
   const internals = {
     invoke: async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
-      // Copied into this realm, so tests compare plain objects with the page's arguments.
-      calls.push({ command, args: args === undefined ? undefined : { ...args } });
+      // Copied into this realm as the IPC serializes them, so tests compare plain objects with
+      // the page's arguments, nested ones included.
+      calls.push({
+        command,
+        args: args === undefined ? undefined : JSON.parse(JSON.stringify(args)),
+      });
       return respond(command, args);
     },
   };

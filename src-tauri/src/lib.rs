@@ -6,28 +6,48 @@
 //! browser, keeps a single instance and restores the window's size and position. It gives the
 //! application's own origin the `window.cadenwayDesktop` bridge ([`bridge`]) for the sign-in
 //! through the system browser ([`handoff`]), whose callback, like the `open` links, arrives as a
-//! deep link of the build's scheme ([`deeplink`]).
+//! deep link of the build's scheme ([`deeplink`]), and for the desktop's own features: system
+//! notifications ([`notification`]), the unread count on the icon ([`badge`]) and the shell's
+//! settings ([`preferences`]). A tray icon ([`tray`]) keeps the shell at hand once the window is
+//! closed to it, and an optional global shortcut ([`shortcut`]) brings it forward.
 
+mod badge;
 mod bridge;
 mod connect;
 mod deeplink;
 mod handoff;
+mod locale;
 mod navigation;
+mod notification;
+mod preferences;
+mod shortcut;
 mod target;
+mod tray;
 
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
-use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{
+    AppHandle, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_window_state::StateFlags;
 use url::Url;
 
+use crate::badge::Badge;
 use crate::bridge::BridgeToken;
 use crate::deeplink::{LinkScheme, StartPage};
 use crate::handoff::Handoff;
 use crate::navigation::Decision;
+use crate::notification::Shown;
+use crate::preferences::Settings;
+use crate::shortcut::Availability;
 use crate::target::AppTarget;
 
 /// Label of the only window.
 pub(crate) const MAIN_WINDOW: &str = "main";
+
+/// The argument the login item starts the shell with: it then starts in the tray, its window
+/// hidden, as the setting "Launch at login" promises.
+const LOGIN_ARGUMENT: &str = "--login";
 
 /// Starts the shell and blocks until it exits.
 ///
@@ -36,22 +56,42 @@ pub(crate) const MAIN_WINDOW: &str = "main";
 /// Panics when Tauri cannot create the event loop or the window: the process has nothing to
 /// show, so it stops with the reason instead of running without a window.
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         // Registered first, as the plugin requires: a second launch focuses the running window
         // and exits instead of opening another one. With its `deep-link` feature, the link a
         // second launch carries (Windows, Linux) reaches the deep-link plugin's handler first.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| focus_main_window(app)))
         .plugin(tauri_plugin_deep_link::init())
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        // The window's visibility is the shell's: it starts hidden when launched at login and
+        // hides when closed to the tray, which a restored state must not undo.
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(StateFlags::all() - StateFlags::VISIBLE)
+                .build(),
+        )
         // The plugin's own handling of `target="_blank"` clicks calls its `open_url` command, which
         // remote pages are not allowed to invoke: the click would be lost. Off, the click reaches
         // `on_new_window`, which opens allowed links from Rust without any remote IPC.
         .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
+        // Driven from Rust only; no capability grants a page any of their commands. The
+        // notification plugin comes without the `window.Notification` shim it adds to pages.
+        .plugin(notification::plugin())
+        .plugin(tauri_plugin_store::Builder::default().build())
+        .plugin(tauri_plugin_autostart::Builder::new().arg(LOGIN_ARGUMENT).build())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, pressed, event| shortcut::handle(app, pressed, event.state))
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             connect::connect,
             bridge::begin_sign_in,
             bridge::take_verifier,
             bridge::open_external,
+            bridge::notify,
+            bridge::set_badge,
+            bridge::get_preferences,
+            bridge::set_preferences,
         ])
         .setup(|app| {
             let override_url = if cfg!(debug_assertions) {
@@ -77,26 +117,45 @@ pub fn run() {
             app.manage(scheme);
             app.manage(Handoff::default());
             app.manage(StartPage::default());
-            create_main_window(app.handle(), target, script)?;
+            app.manage(Badge::default());
+            app.manage(Shown::default());
+            app.manage(Availability::detect());
+            let settings = preferences::load(app.handle());
+            app.manage(settings);
+            preferences::restore(app.handle());
+            let at_login = std::env::args().any(|argument| argument == LOGIN_ARGUMENT);
+            create_main_window(app.handle(), target, script, !at_login)?;
+            notification::listen(app.handle());
+            tray::create(app.handle())?;
             deeplink::listen(app.handle());
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("the Cadenway desktop shell failed to start");
+    app.run(|app, event| {
+        // macOS: a click on the Dock icon shows the window closed to the tray.
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = event {
+            focus_main_window(app);
+        }
+        let _ = (app, event);
+    });
 }
 
 fn create_main_window<R: Runtime>(
     app: &AppHandle<R>,
     target: AppTarget,
     bridge_script: String,
+    visible: bool,
 ) -> tauri::Result<WebviewWindow<R>> {
     let opener = app.clone();
     let window_opener = app.clone();
     let title = app.config().product_name.clone().unwrap_or_else(|| "Cadenway".to_owned());
-    WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))
+    let window = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))
         .title(title)
         .inner_size(1280.0, 800.0)
         .min_inner_size(960.0, 600.0)
+        .visible(visible)
         // Runs before every page's own scripts; it installs the bridge only in the top frame of
         // the application's origin and does nothing anywhere else.
         .initialization_script(bridge_script)
@@ -131,7 +190,21 @@ fn create_main_window<R: Runtime>(
             }
             NewWindowResponse::Deny
         })
-        .build()
+        .build()?;
+    // Closing the window hides it in the tray while `closeToTray` is on; Quit, in the tray or the
+    // application menu, still quits.
+    let closing = window.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            let to_tray =
+                closing.try_state::<Settings>().is_some_and(|settings| settings.closes_to_tray());
+            if to_tray {
+                api.prevent_close();
+                let _ = closing.hide();
+            }
+        }
+    });
+    Ok(window)
 }
 
 fn open_externally<R: Runtime>(app: &AppHandle<R>, url: &Url) {
@@ -142,11 +215,19 @@ fn open_externally<R: Runtime>(app: &AppHandle<R>, url: &Url) {
     }
 }
 
-/// Brings the main window forward: a second launch, a deep link.
+/// Brings the main window forward, shown again if it was closed to the tray: a second launch, a
+/// deep link, a notification, the tray, the global shortcut.
 pub(crate) fn focus_main_window<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+    let Some(window) = app.get_webview_window(MAIN_WINDOW) else { return };
+    let hidden = !window.is_visible().unwrap_or(true);
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    // Windows drops the taskbar overlay with the hidden window's button; it is drawn again.
+    if hidden
+        && let (Some(badge), Some(settings)) =
+            (app.try_state::<Badge>(), app.try_state::<Settings>())
+    {
+        badge.refresh(app, settings.shows_badge());
     }
 }

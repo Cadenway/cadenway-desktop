@@ -5,14 +5,18 @@ the web application. The window shows `app.<domain>` itself, never a copy of it,
 cookie, the cross-site rules and every screen stay those of the web application. The shell adds what
 a browser tab cannot: its own window and icon, a single instance, the window's size and position
 kept between launches, links to other sites opened in the system browser, an offline page that
-tries again on its own, the sign-in through the system browser and `cadenway://` links.
+tries again on its own, the sign-in through the system browser and `cadenway://` links, system
+notifications, the unread count on the icon, a tray icon to close the window to, a login item and a
+global shortcut.
 
 ```text
 bridge/          ← window.cadenwayDesktop, and its test against the web application's contract
 fallback/        ← the offline page the window opens on, and its English and French catalogs
 src-tauri/
 ├─ src/          ← the shell: target address, navigation allowlist, the `connect` command,
-│                  the bridge commands, the sign-in handoff, deep links
+│                  the bridge commands, the sign-in handoff, deep links, notifications, badge,
+│                  settings, global shortcut, tray
+├─ locale/       ← the tray menu's English and French catalogs
 ├─ capabilities/ ← what each page may call: `connect` for the offline page, the bridge for the app
 ├─ permissions/  ← the bridge's permission set
 ├─ icons/        ← generated from assets/app-icon.svg
