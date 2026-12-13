@@ -23,7 +23,8 @@
 //!
 //! A click on a notification and the tray's Inbox and Preferences open pages the same way, by a
 //! path below the locale segment ([`open_in_locale`]): in the locale the window shows (`/en/`,
-//! `/fr/`), English when it shows no page of the application.
+//! `/fr/`), English when it shows no page of the application. One resolver ([`destination`])
+//! turns such a path into the page, when a notification is accepted and when it is clicked.
 //!
 //! Anything else, any extra parameter, a repeated one or another scheme, is ignored. Any program
 //! of the computer can send these links, so nothing in them is trusted beyond these checks.
@@ -37,6 +38,7 @@ use url::Url;
 
 use crate::handoff::{Handoff, is_handoff_code, is_state_shaped};
 use crate::navigation::{has_credentials, is_local_page};
+use crate::notification::is_application_path;
 use crate::target::AppTarget;
 
 /// Configuration key, under `plugins`, of the deep-link plugin.
@@ -330,12 +332,12 @@ fn open<R: Runtime>(app: &AppHandle<R>, target: &AppTarget, path: &str) {
 }
 
 /// Shows a page of the application given by its path below the locale segment, in the locale the
-/// window shows: a notification's or the tray's. A path an `open` link could not carry only
-/// brings the window forward.
+/// window shows: a notification's or the tray's, resolved by [`destination`]. A path it refuses
+/// only brings the window forward.
 pub fn open_in_locale<R: Runtime>(app: &AppHandle<R>, path: &str) {
     let Some(target) = app.try_state::<AppTarget>() else { return };
     let current = app.get_webview_window(crate::MAIN_WINDOW).and_then(|window| window.url().ok());
-    match localized_url(&target, locale_of(current.as_ref(), &target), path) {
+    match destination(&target, locale_of(current.as_ref(), &target), path) {
         Some(url) => show_page(app, url),
         None => crate::focus_main_window(app),
     }
@@ -351,13 +353,25 @@ pub fn locale_of(current: Option<&Url>, target: &AppTarget) -> &'static str {
     LOCALES.into_iter().find(|locale| segment.as_deref() == Some(*locale)).unwrap_or(DEFAULT_LOCALE)
 }
 
-/// The page of a path below a locale segment, with the checks of an `open` link's path.
-pub fn localized_url(target: &AppTarget, locale: &str, path: &str) -> Option<Url> {
-    if !is_open_path(path) || !LOCALES.contains(&locale) {
+/// The page of an application path below a locale segment: the one resolver of a notification's
+/// path, when the shell accepts the notification and when it is clicked, and of the tray's pages.
+///
+/// The path is one the web application may send ([`is_application_path`]): its text is parsed as
+/// a URL path with its query (`/atelier-nord?task=CAD-482`), the parser percent-encoding spaces
+/// and other characters a URL cannot hold, after `/<locale>`. The result must stay on the
+/// application's origin, with its scheme and no credentials, and its normalized path must be
+/// `/<locale>` followed by the path's own normalized path: dot segments (`/../fr/home`,
+/// `/%2e%2e/`) that climb out of the path, and so out of the chosen locale, are refused whatever
+/// the locale, so a notification accepted in one locale opens in the other too.
+pub fn destination(target: &AppTarget, locale: &str, path: &str) -> Option<Url> {
+    if !is_application_path(path) || !LOCALES.contains(&locale) {
         return None;
     }
+    let own = target.url().join(path).ok()?;
     let url = target.url().join(&format!("/{locale}{path}")).ok()?;
-    (target.is_same_origin(&url) && !has_credentials(&url)).then_some(url)
+    let in_locale = url.path() == format!("/{locale}{}", own.path());
+    let on_origin = url.scheme() == target.url().scheme() && target.is_same_origin(&url);
+    (on_origin && in_locale && !has_credentials(&url)).then_some(url)
 }
 
 /// Shows a checked page of the application, or keeps it for when the offline page connects;
@@ -672,21 +686,46 @@ mod tests {
 
     #[test]
     fn opens_a_path_below_the_locale_segment() {
-        let url = localized_url(&target(), "fr", "/atelier-nord?task=CAD-482").unwrap();
-        assert_eq!(url.as_str(), "https://app.staging.cadenway.com/fr/atelier-nord?task=CAD-482");
-        let url = localized_url(&target(), "en", "/home").unwrap();
-        assert_eq!(url.as_str(), "https://app.staging.cadenway.com/en/home");
-        let url = localized_url(&target(), "en", "/").unwrap();
-        assert_eq!(url.as_str(), "https://app.staging.cadenway.com/en/");
-        // The checks of an `open` path, and the application's locales only.
-        for path in ["", "home", "//evil.example/", "/a\\b", "/a b", "/a\nb", "/a//b"] {
-            assert_eq!(localized_url(&target(), "en", path), None, "{path:?}");
+        let resolved = |locale: &str, path: &str| {
+            destination(&target(), locale, path).map(|url| url.as_str().to_owned())
+        };
+        let app = "https://app.staging.cadenway.com";
+        let opened = [
+            ("fr", "/atelier-nord?task=CAD-482", "/fr/atelier-nord?task=CAD-482"),
+            ("en", "/home", "/en/home"),
+            ("en", "/", "/en/"),
+            ("en", "/?task=CAD-1", "/en/?task=CAD-1"),
+            // Spaces and other characters a URL cannot hold are percent-encoded, in the path and
+            // in the query; existing escapes are kept as they are.
+            ("en", "/space here?q=a b", "/en/space%20here?q=a%20b"),
+            ("fr", "/café/équipe", "/fr/caf%C3%A9/%C3%A9quipe"),
+            ("en", "/a//b", "/en/a//b"),
+            ("en", "/%2F%2Fevil.example", "/en/%2F%2Fevil.example"),
+            ("en", "/a#section", "/en/a#section"),
+            ("en", "/a/./b/../c", "/en/a/c"),
+            ("fr", "/a/..", "/fr/"),
+        ];
+        for (locale, path, expected) in opened {
+            assert_eq!(resolved(locale, path), Some(format!("{app}{expected}")), "{path:?}");
         }
-        assert_eq!(localized_url(&target(), "de", "/home"), None);
-        assert_eq!(localized_url(&target(), "", "/home"), None);
-        // Dot segments resolve inside the application's origin and stay there.
-        let url = localized_url(&target(), "en", "/../../fr/home").unwrap();
-        assert_eq!(url.as_str(), "https://app.staging.cadenway.com/fr/home");
+        // Not an application path, not a locale of the application, or a path whose dot segments
+        // leave the chosen locale.
+        for (locale, path) in [
+            ("en", ""),
+            ("en", "home"),
+            ("en", "//evil.example/"),
+            ("en", "/a\\b"),
+            ("en", "/a\nb"),
+            ("de", "/home"),
+            ("", "/home"),
+            ("en", "/../../fr/home"),
+            ("fr", "/../fr/home"),
+            ("en", "/.."),
+            ("fr", "/%2e%2e/en/home"),
+            ("en", "/./../evil"),
+        ] {
+            assert_eq!(resolved(locale, path), None, "{locale} {path:?}");
+        }
     }
 
     #[test]

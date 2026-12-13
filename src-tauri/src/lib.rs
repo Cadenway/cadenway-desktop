@@ -73,8 +73,9 @@ pub fn run() {
         // remote pages are not allowed to invoke: the click would be lost. Off, the click reaches
         // `on_new_window`, which opens allowed links from Rust without any remote IPC.
         .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
-        // Driven from Rust only; no capability grants a page any of their commands.
-        .plugin(tauri_plugin_notification::init())
+        // Driven from Rust only; no capability grants a page any of their commands. The
+        // notification plugin comes without the `window.Notification` shim it adds to pages.
+        .plugin(notification::plugin())
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_autostart::Builder::new().arg(LOGIN_ARGUMENT).build())
         .plugin(
@@ -121,6 +122,7 @@ pub fn run() {
             app.manage(Availability::detect());
             let settings = preferences::load(app.handle());
             app.manage(settings);
+            preferences::restore(app.handle());
             let at_login = std::env::args().any(|argument| argument == LOGIN_ARGUMENT);
             create_main_window(app.handle(), target, script, !at_login)?;
             notification::listen(app.handle());

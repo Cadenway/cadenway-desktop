@@ -37,11 +37,11 @@ use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
 use crate::badge::{Badge, parse_count};
-use crate::deeplink::is_completion_page;
+use crate::deeplink::{self, is_completion_page};
 use crate::handoff::{Handoff, SignInStart, random_secret};
 use crate::navigation::{external_address, has_credentials};
 use crate::notification::{self, Notice, Shown};
-use crate::preferences::{self, Answer, Patch, Settings, WriteError};
+use crate::preferences::{self, Answer, Patch, Settings, System, WriteError};
 use crate::target::AppTarget;
 
 /// The compiled init script, from `bridge/src/cadenway-desktop.ts` (`pnpm build:bridge`).
@@ -212,8 +212,11 @@ pub fn notify(
     path: Value,
     token: String,
 ) -> Result<(), BridgeError> {
-    check_caller(&window, &target, &bridge_token, &token)?;
+    let page = check_caller(&window, &target, &bridge_token, &token)?;
     let notice = Notice::parse(&title, &body, &path).ok_or(BridgeError::Refused)?;
+    // The same resolver opens the path at click time: a notification it could not open is refused.
+    let locale = deeplink::locale_of(Some(&page), &target);
+    deeplink::destination(&target, locale, &notice.path).ok_or(BridgeError::Refused)?;
     if !settings.notifies() || notification::show(&app, &shown, notice) {
         Ok(())
     } else {
@@ -252,7 +255,7 @@ pub fn get_preferences(
     token: String,
 ) -> Result<Answer, BridgeError> {
     check_caller(&window, &target, &bridge_token, &token)?;
-    Ok(preferences::read(&app, &settings))
+    Ok(preferences::read(&System::new(&app), &settings))
 }
 
 /// `setPreferences`: puts a change of settings in effect, stores it and answers the settings
@@ -270,10 +273,12 @@ pub fn set_preferences(
 ) -> Result<Answer, BridgeError> {
     check_caller(&window, &target, &bridge_token, &token)?;
     let patch = Patch::parse(&patch).ok_or(BridgeError::Refused)?;
-    preferences::write(&app, &settings, &patch).map_err(|error| match error {
+    let system = System::new(&app);
+    preferences::write(&system, &settings, &patch).map_err(|error| match error {
         WriteError::Unavailable => BridgeError::Refused,
         WriteError::Failed => BridgeError::Failed,
-    })
+    })?;
+    Ok(preferences::read(&system, &settings))
 }
 
 #[cfg(test)]

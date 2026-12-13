@@ -24,7 +24,7 @@ side-by-side staging and production builds.
 | Notifications and their clicks | `src-tauri/src/notification.rs` |
 | Unread count on the icon, Windows overlay | `src-tauri/src/badge.rs` |
 | Desktop settings, login item | `src-tauri/src/preferences.rs` |
-| Global shortcut | `src-tauri/src/shortcut.rs` |
+| Global shortcut, the palette script it runs | `src-tauri/src/shortcut.rs`, `bridge/src/command-palette.ts` |
 | Tray icon and menu, its labels | `src-tauri/src/tray.rs`, `src-tauri/src/locale.rs`, `src-tauri/locale/` |
 | Arguments both sides check alike | `bridge/contract/desktop-arguments.json`, `bridge/contract/external-urls.json` |
 | What a page may call | `src-tauri/capabilities/*.json`, `src-tauri/permissions/bridge.toml` |
@@ -39,7 +39,10 @@ side-by-side staging and production builds.
   follows the web application's `DesktopBridge` contract and checks its caller's origin.
 - Register `tauri-plugin-single-instance` first. Every plugin gets the least permission set in a
   capability scoped to the window and the local page; a plugin the shell drives from Rust only
-  (notification, store, autostart, global shortcut) gets none.
+  (notification, store, autostart, global shortcut) gets none, and a page script such a plugin
+  would add is left out (`notification::plugin`). A script the shell evaluates in the page checks
+  its frame, origin and protocol itself when it acts, not only before `eval`.
+- A change of settings lands whole or not at all; undo the system's part at the first failure.
 - A plugin call that waits for the main thread (the global shortcut on macOS) runs in an `async`
   command or a spawned task, never while holding a lock the main thread takes.
 - Platform code stays behind the smallest `cfg`; the branches the local system does not compile

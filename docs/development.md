@@ -63,7 +63,9 @@ record the commit and the blob ids (`git hash-object <file>`) in `source.json`, 
 `bridge/contract/external-urls.json` holds the addresses both the web application's
 `externalUrlOf` and the shell's `external_address` must treat alike, and
 `bridge/contract/desktop-arguments.json` the notifications, badge counts and changes of settings
-both sides take or refuse (a badge case says what each side does, the shell's bound being lower);
+both sides take or refuse (a badge case says what each side does, the shell's bound being lower,
+and a notification case marked `"shell": false` is one the shell refuses because its path climbs
+out of the locale segment);
 the Rust tests read both. Report every command with its result, and say
 which checks did not run and why. CI also builds both configurations on Linux, Windows and macOS,
 runs `cargo deny` and compares the `.claude` and `.codex` copies of rules and skills.

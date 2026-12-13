@@ -10,10 +10,12 @@
 //!
 //! The web application opens its palette on `mod+k` (cadenway-webapp, `CommandPalette` through
 //! `ShortcutsService`, a `keydown` listener on the document that reads the key and its
-//! modifiers). The shell sends that same key to the document ([`PALETTE_SCRIPT`]), with Cmd on
-//! macOS and Ctrl elsewhere as the service expects, and only to the main window when it shows
-//! the application's origin: the page needs no hook of its own, and a screen without the palette
-//! (sign-in) ignores the key.
+//! modifiers). The shell sends that same key to the document ([`palette_script`], compiled from
+//! `bridge/src/command-palette.ts`), with Cmd on macOS and Ctrl elsewhere as the service expects,
+//! and only to the main window when it shows the application's origin: the shell checks the
+//! window's address, and the script checks again when it dispatches, in the top frame, that the
+//! page is still on that origin with its protocol, since the page may navigate in between. The
+//! page needs no hook of its own, and a screen without the palette (sign-in) ignores the key.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -23,14 +25,21 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 use crate::bridge::is_bridge_caller;
 use crate::target::AppTarget;
 
-/// Sends the palette's `mod+k` to the page's document, the way a key press would reach the web
-/// application's shortcut service.
-const PALETTE_SCRIPT: &str = "(() => {
-  const mac = /mac|iphone|ipad|ipod/i.test(navigator.platform);
-  document.dispatchEvent(new KeyboardEvent('keydown', {
-    key: 'k', code: 'KeyK', ctrlKey: !mac, metaKey: mac, bubbles: true, cancelable: true,
-  }));
-})();";
+/// The compiled palette script, from `bridge/src/command-palette.ts` (`pnpm build:bridge`).
+const PALETTE_SCRIPT: &str = include_str!("../../bridge/dist/command-palette.js");
+
+/// What the compiled script holds in place of its configuration, once.
+const PALETTE_PLACEHOLDER: &str = "__CADENWAY_PALETTE_CONFIG__";
+
+/// The palette script for the build's application origin: it sends the palette's `mod+k` to the
+/// page's document only while the top frame shows that origin with its protocol.
+pub fn palette_script(target: &AppTarget) -> String {
+    let config = serde_json::json!({
+        "origin": target.origin(),
+        "protocol": format!("{}:", target.url().scheme()),
+    });
+    PALETTE_SCRIPT.replacen(PALETTE_PLACEHOLDER, &config.to_string(), 1)
+}
 
 /// The combination: Cmd+Shift+Space on macOS, Ctrl+Shift+Space elsewhere.
 pub fn combination() -> Shortcut {
@@ -103,7 +112,7 @@ pub fn handle<R: Runtime>(app: &AppHandle<R>, shortcut: &Shortcut, state: Shortc
     let shows_application =
         window.url().is_ok_and(|url| is_bridge_caller(window.label(), &url, &target));
     if shows_application {
-        let _ = window.eval(PALETTE_SCRIPT);
+        let _ = window.eval(palette_script(&target));
     }
 }
 
@@ -149,7 +158,23 @@ mod tests {
         for part in ["'keydown'", "key: 'k'", "code: 'KeyK'", "ctrlKey: !mac", "metaKey: mac"] {
             assert!(PALETTE_SCRIPT.contains(part), "{part}");
         }
-        assert!(PALETTE_SCRIPT.contains("document.dispatchEvent"));
+        assert!(PALETTE_SCRIPT.contains("dispatchEvent"));
         assert!(!PALETTE_SCRIPT.contains("shiftKey"), "the service wants mod+k without Shift");
+    }
+
+    #[test]
+    fn the_palette_script_checks_its_frame_origin_and_protocol_before_dispatching() {
+        assert_eq!(PALETTE_SCRIPT.matches(PALETTE_PLACEHOLDER).count(), 1);
+        let guard = PALETTE_SCRIPT.find("location.origin !== config.origin").unwrap();
+        assert!(PALETTE_SCRIPT.contains("location.protocol !== config.protocol"));
+        let frame = PALETTE_SCRIPT.find("scope.top !== scope.self").unwrap();
+        let dispatch = PALETTE_SCRIPT.find("dispatchEvent").unwrap();
+        assert!(guard < dispatch && frame < dispatch, "checked before it dispatches");
+        let target = AppTarget::parse("https://app.staging.cadenway.com/", false).unwrap();
+        let script = palette_script(&target);
+        assert!(!script.contains(PALETTE_PLACEHOLDER));
+        assert!(
+            script.contains(r#"{"origin":"https://app.staging.cadenway.com","protocol":"https:"}"#)
+        );
     }
 }

@@ -50,6 +50,11 @@ windows = { version = "0.62.2", features = ["System_UserProfile", "Foundation_Co
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSLocale", "NSArray", "NSString"] }
 
+# Asks the notification server whether it reads markup in a body (src/notification.rs): the same
+# crate and version tauri-plugin-notification sends notifications with, no new crate.
+[target.'cfg(target_os = "linux")'.dependencies]
+notify-rust = "4.19.0"
+
 [lints.rust]
 unsafe_code = "forbid"
 

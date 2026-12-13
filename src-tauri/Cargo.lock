@@ -355,6 +355,7 @@ name = "cadenway-desktop"
 version = "0.0.0"
 dependencies = [
  "getrandom 0.3.4",
+ "notify-rust",
  "objc2-foundation",
  "reqwest",
  "serde",

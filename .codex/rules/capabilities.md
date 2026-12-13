@@ -27,7 +27,9 @@ paths:
   `bridge/contract/desktop-arguments.json` or `external-urls.json` run against both sides. A new
   bridge method is a new command, added to the set, with the contract of the web application first.
 - The notification, store, autostart and global shortcut plugins are driven from Rust only: no
-  capability grants any of their permissions, to any page.
+  capability grants any of their permissions, to any page. No plugin script runs in a page: the
+  notification plugin is registered through `notification::plugin`, without its
+  `window.Notification` shim, and a Rust test keeps it that way.
 - Never grant a `shell`, `fs`, `http`, `process` or `updater` permission to a page. Updates run from
   Rust; links open through the opener plugin from Rust, after the navigation decision.
 - Keep the content security policy of the bundled page strict (`'self'`, the IPC origins); a new

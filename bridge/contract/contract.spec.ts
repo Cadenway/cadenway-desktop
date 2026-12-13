@@ -42,6 +42,8 @@ interface ArgumentCases {
     readonly body: unknown;
     readonly path: unknown;
     readonly accepted: boolean;
+    /** The shell's answer where it differs: it refuses a path it could not open. */
+    readonly shell?: boolean;
   }[];
   readonly lengths: readonly {
     readonly field: 'title' | 'body' | 'path';
@@ -275,9 +277,11 @@ test('setPreferences hands the shell the change and resolves the settings it con
 
 test('the shell checks notifications as the web application does', () => {
   assert.ok(argumentCases.notifications.length >= 20);
-  for (const { title, body, path, accepted } of argumentCases.notifications) {
+  for (const { title, body, path, accepted, shell } of argumentCases.notifications) {
     const checked = desktopNotificationOf({ title, body, path });
     assert.equal(checked !== null, accepted, JSON.stringify({ title, body, path }));
+    // The shell also refuses a path whose dot segments leave the locale; never the reverse.
+    assert.ok(accepted || shell !== true, JSON.stringify(path));
   }
   assert.ok(argumentCases.lengths.length >= 6);
   for (const { field, unit, times, accepted } of argumentCases.lengths) {

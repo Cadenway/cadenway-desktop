@@ -4,11 +4,14 @@
 //! (cadenway-webapp, `InboxDesktopStore`), with a title, a body and the path of the page to open,
 //! below the locale segment (`/atelier-nord?task=CAD-482`). [`Notice::parse`] checks them with the
 //! web application's own rules (`desktopNotificationOf`), lengths counted in UTF-16 code units as
-//! JavaScript counts them, so a notification the application may send is never refused and nothing
-//! else is shown. The shell shows nothing while its `notifications` setting is off.
+//! JavaScript counts them, so nothing else is shown. The `notify` command also refuses a path the
+//! one resolver of notification paths ([`crate::deeplink::destination`]) could not open in the
+//! window's locale, such as `/../fr/home`; the shared cases mark those. The shell shows nothing
+//! while its `notifications` setting is off. On Linux the body is sent as literal text, escaped
+//! for a notification server that reads markup ([`markup_escaped`]).
 //!
-//! A click on a notification brings the window forward and opens its path in the locale the window
-//! shows ([`crate::deeplink::open_in_locale`]), with the rules of an `open` link: never during a
+//! A click on a notification brings the window forward and opens its path, through the same
+//! resolver, in the locale the window shows ([`crate::deeplink::open_in_locale`]): never during a
 //! sign-in's completion, and kept for later while the offline page connects. The shell keeps the
 //! paths of its latest notifications ([`Shown`]); a click on an older one only brings the window
 //! forward.
@@ -23,9 +26,12 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
-use tauri::plugin::PermissionState;
-use tauri::{AppHandle, Runtime};
+use tauri::ipc::Invoke;
+use tauri::plugin::{PermissionState, Plugin, TauriPlugin};
+use tauri::webview::PageLoadPayload;
+use tauri::{AppHandle, RunEvent, Runtime, Webview, Window};
 use tauri_plugin_notification::NotificationExt;
+use url::Url;
 
 /// The longest title, in UTF-16 code units (`DESKTOP_NOTIFICATION_LIMITS.title`).
 pub const TITLE_LIMIT: usize = 256;
@@ -127,8 +133,101 @@ pub fn show<R: Runtime>(app: &AppHandle<R>, shown: &Shown, notice: Notice) -> bo
         let _ = notifications.request_permission();
     }
     let Notice { title, body, path } = notice;
+    #[cfg(target_os = "linux")]
+    let body = literal_body(&body);
     let id = shown.remember(path);
     notifications.builder().id(id).title(title).body(body).show().is_ok()
+}
+
+/// A body the Linux notification server shows as the literal text it is. The Desktop
+/// Notifications Specification lets the body carry markup (`<b>`, `<a href>`, `<img>`) when the
+/// server announces `body-markup`, and says markup sent to a server without it shows as typed:
+/// the body is escaped for a server that reads markup, or that cannot say, and left as it is for
+/// one that does not. The summary (the title) is plain text in the specification.
+#[cfg(target_os = "linux")]
+fn literal_body(body: &str) -> String {
+    static READS_MARKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let reads_markup = *READS_MARKUP.get_or_init(|| match notify_rust::get_capabilities() {
+        Ok(capabilities) => capabilities.iter().any(|capability| capability == "body-markup"),
+        Err(_) => true,
+    });
+    if reads_markup { markup_escaped(body) } else { body.to_owned() }
+}
+
+/// Text as the literal content of notification markup: `&`, `<`, `>` and both quotes become
+/// entities, as `g_markup_escape_text` of the GNOME library writes them, so no tag, link or entity of the text
+/// is read as markup.
+#[cfg(any(test, target_os = "linux"))]
+pub fn markup_escaped(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+/// The notification plugin, driven from Rust only, without the script it would add to every page.
+///
+/// `tauri-plugin-notification` always registers an init script that replaces the page's
+/// `window.Notification` with a shim calling its own commands; in the application's page, which
+/// no capability lets reach them, the shim would only break the browser's API and call denied
+/// commands on load. The plugin has no option to leave it out, so [`Scriptless`] registers the
+/// plugin with everything but that script.
+pub fn plugin<R: Runtime>() -> Scriptless<TauriPlugin<R>> {
+    Scriptless(tauri_plugin_notification::init())
+}
+
+/// A plugin registered without its page init script; every other hook is the plugin's own.
+pub struct Scriptless<P>(P);
+
+impl<R: Runtime, P: Plugin<R>> Plugin<R> for Scriptless<P> {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn initialize(
+        &mut self,
+        app: &AppHandle<R>,
+        config: Value,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.0.initialize(app, config)
+    }
+
+    // `initialization_script_2`, which Tauri reads, defaults to this one: no script either.
+    fn initialization_script(&self) -> Option<String> {
+        None
+    }
+
+    fn window_created(&mut self, window: Window<R>) {
+        self.0.window_created(window);
+    }
+
+    fn webview_created(&mut self, webview: Webview<R>) {
+        self.0.webview_created(webview);
+    }
+
+    fn on_navigation(&mut self, webview: &Webview<R>, url: &Url) -> bool {
+        self.0.on_navigation(webview, url)
+    }
+
+    fn on_page_load(&mut self, webview: &Webview<R>, payload: &PageLoadPayload<'_>) {
+        self.0.on_page_load(webview, payload);
+    }
+
+    fn on_event(&mut self, app: &AppHandle<R>, event: &RunEvent) {
+        self.0.on_event(app, event);
+    }
+
+    fn extend_api(&mut self, invoke: Invoke<R>) -> bool {
+        self.0.extend_api(invoke)
+    }
 }
 
 /// Opens the page of a notification the person clicks. Registered at start-up, before any
@@ -155,6 +254,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::deeplink::destination;
+    use crate::target::AppTarget;
 
     /// The shared cases of `bridge/contract/desktop-arguments.json`, which `pnpm test:contract`
     /// also runs against the web application's own checks.
@@ -164,12 +265,27 @@ mod tests {
         lengths: Vec<LengthCase>,
     }
 
+    /// `accepted` is the web application's answer; `shell`, when present, the shell's where it
+    /// refuses a notification whose path it could not open.
     #[derive(Deserialize)]
     struct NotificationCase {
         title: Value,
         body: Value,
         path: Value,
         accepted: bool,
+        shell: Option<bool>,
+    }
+
+    fn target() -> AppTarget {
+        AppTarget::parse("https://app.staging.cadenway.com/", false).unwrap()
+    }
+
+    /// What the `notify` command takes: a notification the web application may send, whose path
+    /// the one resolver opens in the locale.
+    fn opens(title: &Value, body: &Value, path: &Value, locale: &str) -> bool {
+        Notice::parse(title, body, path)
+            .and_then(|notice| destination(&target(), locale, &notice.path))
+            .is_some()
     }
 
     /// A notification whose one field repeats `unit` `times` times, the others valid.
@@ -211,7 +327,63 @@ mod tests {
             fields[case.field.as_str()] = json!(case.unit.repeat(case.times));
             let parsed = Notice::parse(&fields["title"], &fields["body"], &fields["path"]);
             assert_eq!(parsed.is_some(), case.accepted, "{} x {}", case.unit, case.times);
+            for locale in ["en", "fr"] {
+                let opened = opens(&fields["title"], &fields["body"], &fields["path"], locale);
+                assert_eq!(opened, case.accepted, "{} x {} in {locale}", case.unit, case.times);
+            }
         }
+    }
+
+    #[test]
+    fn opens_every_notification_it_accepts_in_either_locale() {
+        let cases = cases();
+        assert!(cases.notifications.iter().any(|case| case.shell == Some(false)));
+        for case in cases.notifications {
+            let shell = case.shell.unwrap_or(case.accepted);
+            assert!(case.accepted || !shell, "the shell takes no more than the web application");
+            for locale in ["en", "fr"] {
+                let opened = opens(&case.title, &case.body, &case.path, locale);
+                assert_eq!(opened, shell, "{} in {locale}", case.path);
+                // At click time the same resolver lands on the chosen locale.
+                if let Some(url) =
+                    case.path.as_str().and_then(|path| destination(&target(), locale, path))
+                {
+                    assert!(url.path().starts_with(&format!("/{locale}/")), "{url}");
+                    assert_eq!(url.origin(), target().url().origin());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn registers_the_notification_plugin_without_its_page_script() {
+        let raw = tauri_plugin_notification::init::<tauri::Wry>();
+        assert!(raw.initialization_script().is_some(), "the plugin's own script exists");
+        assert!(raw.initialization_script_2().is_some());
+        let registered = plugin::<tauri::Wry>();
+        assert_eq!(registered.name(), "notification");
+        assert!(registered.initialization_script().is_none());
+        assert!(registered.initialization_script_2().is_none(), "Tauri reads this one");
+        // The shell registers this one, never the plugin's own `init`.
+        let start_up = include_str!("lib.rs");
+        assert!(start_up.contains(".plugin(notification::plugin())"));
+        assert!(!start_up.contains("tauri_plugin_notification::init"));
+    }
+
+    #[test]
+    fn escapes_a_body_as_literal_markup_text() {
+        assert_eq!(
+            markup_escaped("Plain text, déjà vu\nline two"),
+            "Plain text, déjà vu\nline two"
+        );
+        assert_eq!(
+            markup_escaped(r#"<a href="https://evil.example/">here</a> & <b>'bold'</b>"#),
+            "&lt;a href=&quot;https://evil.example/&quot;&gt;here&lt;/a&gt; &amp; \
+             &lt;b&gt;&#39;bold&#39;&lt;/b&gt;"
+        );
+        // An entity typed in the text stays the text it is, not the character it names.
+        assert_eq!(markup_escaped("&lt;img src=x&gt;"), "&amp;lt;img src=x&amp;gt;");
+        assert_eq!(markup_escaped(""), "");
     }
 
     #[test]

@@ -26,7 +26,8 @@ their settings. Staging and production are separate builds that install side by 
 and check the checkout for available files and commands.
 
 ```text
-bridge/          # window.cadenwayDesktop: src/ (TypeScript, compiled to dist/), contract/ (test
+bridge/          # window.cadenwayDesktop and the command palette script of the global shortcut:
+                 # src/ (TypeScript, compiled to dist/), contract/ (test
                  # against the web application's DesktopBridge port, copied at a pinned commit,
                  # and the argument cases both sides check alike)
 fallback/        # the offline page the window opens on, its catalogs and tests
@@ -81,7 +82,7 @@ src-tauri/
   init script of the top frame holds, and checks its caller's window, scheme and origin again,
   and every argument with the web application's own limits; `take_verifier` answers the
   completion page only. The notification, store, autostart and global shortcut plugins are driven
-  from Rust only, with no permission granted to any page.
+  from Rust only, with no permission granted to any page and no plugin script in any page.
 - No `unsafe` code. No `unwrap` or `expect` outside tests and the start-up of `run`.
 - No copy of a web application screen, no second front end, no API call from the shell.
 - Navigation stays on the allowlist of `navigation.rs`; other links open in the system browser.

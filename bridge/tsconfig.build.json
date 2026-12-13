@@ -8,5 +8,5 @@
     "rootDir": "src",
     "outDir": "dist"
   },
-  "include": ["src/cadenway-desktop.ts"]
+  "include": ["src/cadenway-desktop.ts", "src/command-palette.ts"]
 }

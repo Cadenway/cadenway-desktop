@@ -15,6 +15,17 @@
     { "title": "T", "body": "", "path": "/space here", "accepted": true },
     { "title": "T", "body": "", "path": "/%2F%2Fevil.example", "accepted": true },
     { "title": "T", "body": "", "path": "/fr/atelier-nord", "accepted": true },
+    { "title": "T", "body": "", "path": "/café/équipe?q=a b", "accepted": true },
+    {
+      "title": "T",
+      "body": "<a href=\"https://evil.example/\">x</a> &amp;",
+      "path": "/a",
+      "accepted": true
+    },
+    { "title": "T", "body": "", "path": "/../fr/home", "accepted": true, "shell": false },
+    { "title": "T", "body": "", "path": "/%2e%2e/home", "accepted": true, "shell": false },
+    { "title": "T", "body": "", "path": "/a/../../evil", "accepted": true, "shell": false },
+    { "title": "T", "body": "", "path": "/..", "accepted": true, "shell": false },
     { "title": "", "body": "", "path": "/a", "accepted": false },
     { "title": "Title\nline", "body": "", "path": "/a", "accepted": false },
     { "title": "Tab\there", "body": "", "path": "/a", "accepted": false },

@@ -20,6 +20,8 @@ Preferences.
 bridge/
 ├─ src/cadenway-desktop.ts       # the init script that defines window.cadenwayDesktop
 ├─ src/cadenway-desktop.spec.ts  # its tests, in a sandboxed page (src/testing/)
+├─ src/command-palette.ts        # the script the global shortcut runs to open the palette, and
+│                                # its tests (command-palette.spec.ts)
 ├─ contract/                     # the test against the web application's DesktopBridge port,
 │                                # copied at the commit webapp/source.json pins
 └─ dist/                         # the compiled script the shell embeds (`pnpm build:bridge`, ignored)
@@ -88,9 +90,11 @@ the Deploy workflow that writes the update manifest into cadenway-ops, which ser
   never logged nor printed by `Debug`. On macOS a link is an event; on Windows and Linux it starts
   a second process, which the single-instance plugin hands to the running one (its `deep-link`
   feature).
-  A click on a notification and the tray's Inbox and Preferences open a path the same way, below
-  the locale segment the window shows (`/en/`, `/fr/`; `en` when it shows no page of the
-  application).
+  A click on a notification and the tray's Inbox and Preferences open a path through one resolver
+  (`destination`), below the locale segment the window shows (`/en/`, `/fr/`; `en` when it shows
+  no page of the application): the path's text is parsed as a URL path and query, percent-encoded
+  by the parser, and the result must stay on the application's origin with the locale segment
+  followed by the path's own normalized path, so dot segments cannot climb out of the locale.
 - `bridge.rs` owns `window.cadenwayDesktop`: the compiled init script, configured with the
   version, the application origin and a 32-byte token drawn at each launch, and the commands
   `begin_sign_in`, `take_verifier`, `open_external`, `notify`, `set_badge`, `get_preferences` and
@@ -102,9 +106,14 @@ the Deploy workflow that writes the update manifest into cadenway-ops, which ser
   capabilities of the contract are not offered yet.
 - `notification.rs` owns `notify.show`: a title of 1 to 256 UTF-16 code units without control
   character, a body of at most 1,024 whose only control character is the line feed, and a path of
-  at most 2,048 with a single leading `/`, no `\` and no control character. It shows nothing while
-  the `notifications` setting is off. It keeps the path of the latest 100 notifications; a click
-  (as far as the system reports one) opens it, with the rules of an `open` link.
+  at most 2,048 with a single leading `/`, no `\` and no control character; the `notify` command
+  also refuses a path the resolver above could not open (the shared cases mark these `"shell":
+false`). It shows nothing while the `notifications` setting is off. It keeps the path of the
+  latest 100 notifications; a click (as far as the system reports one) opens it through the same
+  resolver, with the rules of an `open` link. On Linux the body is escaped as literal text
+  (`&`, `<`, `>`, quotes) when the notification server announces `body-markup`, or cannot say;
+  the title is plain text in the Desktop Notifications Specification. The plugin is registered
+  without the `window.Notification` shim it would add to every page (`notification::plugin`).
 - `badge.rs` owns `badge.set`: a whole count from 0 to 99,999 (the web application takes any safe
   integer; its inbox stays far below), 0 clearing it, shown only while the `badge` setting is on.
   macOS shows the Dock badge, Linux the Unity launcher count; Windows has no count, so the shell
@@ -114,10 +123,16 @@ the Deploy workflow that writes the update manifest into cadenway-ops, which ser
   `closeToTray` (on by default) and `globalShortcut` (off) in `preferences.json` of the build's
   application data folder; `launchAtLogin` (off) is the system's login item itself. An answer
   reflects what is in effect, and leaves out a setting the shell cannot offer on this system. A
-  change names known settings with booleans only and takes effect at once.
+  change names known settings with booleans only and lands whole or not at all: the login item,
+  then the combination, are applied first and undone (and checked) at the first failure; the
+  store is written only after, and a failed save undoes everything. Writes and the start-up
+  restoration of the combination share one lock, and the restoration reads the latest wish.
 - `shortcut.rs` owns the global shortcut, Ctrl+Shift+Space (Cmd+Shift+Space on macOS): it brings
   the window forward and sends the application's own `mod+k` to its document, which opens the
-  command palette. Not offered under Wayland, nor once the system refused the combination.
+  command palette. The shell checks the window's address first, and the script
+  (`bridge/src/command-palette.ts`) checks again when it dispatches that it runs in the top frame
+  of the application's origin with its protocol. Not offered under Wayland, nor once the system
+  refused the combination.
 - `tray.rs` owns the tray icon and its menu (Open, Inbox, Preferences, Quit), in the system's
   language (`locale.rs`, `locale/`). Quit quits whatever `closeToTray` says.
 - `lib.rs` wires the plugins (single instance, deep link, window state, opener, notification,
@@ -134,14 +149,14 @@ the Deploy workflow that writes the update manifest into cadenway-ops, which ser
 
 ## Per platform
 
-| Feature         | Windows                                                                             | macOS                                                           | Linux                                                                           |
-| --------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| Notification    | Toast; a click is reported while the toast is on screen, not from the Action Center | Notification Center; a click is reported                        | The desktop's notification server; a click is reported when it supports actions |
-| Badge           | Taskbar overlay drawn by the shell                                                  | Dock badge                                                      | Unity launcher count where the dock reads it; nothing elsewhere                 |
-| Tray            | Left click opens the window, right click the menu                                   | Left click opens the menu; the Dock icon brings the window back | Menu only (AppIndicator)                                                        |
-| Launch at login | Registry Run key                                                                    | Launch agent                                                    | `~/.config/autostart` entry                                                     |
-| Global shortcut | Ctrl+Shift+Space                                                                    | Cmd+Shift+Space                                                 | Ctrl+Shift+Space under X11; not offered under Wayland                           |
-| Tray language   | Windows' language list                                                              | macOS' preferred languages                                      | `LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG`                                     |
+| Feature         | Windows                                                                             | macOS                                                           | Linux                                                                                                             |
+| --------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| Notification    | Toast; a click is reported while the toast is on screen, not from the Action Center | Notification Center; a click is reported                        | The desktop's notification server; a click is reported when it supports actions; the body is sent as literal text |
+| Badge           | Taskbar overlay drawn by the shell                                                  | Dock badge                                                      | Unity launcher count where the dock reads it; nothing elsewhere                                                   |
+| Tray            | Left click opens the window, right click the menu                                   | Left click opens the menu; the Dock icon brings the window back | Menu only (AppIndicator)                                                                                          |
+| Launch at login | Registry Run key                                                                    | Launch agent                                                    | `~/.config/autostart` entry                                                                                       |
+| Global shortcut | Ctrl+Shift+Space                                                                    | Cmd+Shift+Space                                                 | Ctrl+Shift+Space under X11; not offered under Wayland                                                             |
+| Tray language   | Windows' language list                                                              | macOS' preferred languages                                      | `LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG`                                                                       |
 
 ## Boundaries
 
