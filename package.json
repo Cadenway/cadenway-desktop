@@ -18,7 +18,7 @@
     "dev": "tauri dev --config src-tauri/tauri.dev.conf.json",
     "build": "tauri build",
     "build:production": "tauri build --config src-tauri/tauri.production.conf.json",
-    "test:release": "node --test .github/workflows/release-assets.test.mjs",
+    "test:release": "node --test .github/workflows/release-assets.test.mjs .github/workflows/deploy-checks.test.mjs",
     "build:bridge": "tsc -p bridge/tsconfig.build.json",
     "format": "prettier --write . && cargo fmt --manifest-path src-tauri/Cargo.toml",
     "format:check": "prettier --check . && cargo fmt --manifest-path src-tauri/Cargo.toml --check",

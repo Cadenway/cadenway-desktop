@@ -97,7 +97,7 @@ src-tauri/
 
 Use the `github.md` rule for this checkout's [GitHub homepage](.github/README.md), community
 files, templates, owners and workflows. Cadenway has no organization `.github` repository.
-Keep complete CI and release workflows here, without reusable workflows from siblings.
+Keep complete CI, release and deploy workflows here, without reusable workflows from siblings.
 Keep Renovate local without a shared preset. Apply common changes through a PR in each affected
 repository.
 
@@ -135,6 +135,8 @@ and preserve existing changes.
 - Never push to `main`, merge into it locally, create or push Git tags, or bump a version by hand.
 - Never run a registry publish (`npm publish`, `pnpm publish`, `cargo publish`): releases are built
   by CI.
+- Never start the Deploy workflow (`gh workflow run deploy.yml`) nor approve a deployment: a
+  deploy is a person's decision, made in Actions.
 - Never force-push, and never amend or rebase commits that are already pushed.
 - Never bypass the Git hooks (`--no-verify`, `core.hooksPath` overrides, `ALLOW_MAIN_PUSH=1`,
   `CW_SKIP_PUSH_CHECKS=1`).

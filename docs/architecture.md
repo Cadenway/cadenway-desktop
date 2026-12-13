@@ -58,12 +58,12 @@ src-tauri/
 └─ tauri.production.updater.conf.json  # the same for production, merged over its overlay
 .github/workflows/
 ├─ release.yml              # release-please, then the signed builds and the published release
-└─ release-assets.mjs       # names, updater manifests and checksums of the release's assets
+├─ release-assets.mjs       # names, updater manifests and checksums of the release's assets
+├─ deploy.yml               # by hand: a released version's manifest into cadenway-ops
+└─ deploy-checks.mjs        # the release, manifest and web application checks of a deploy
 ```
 
-Still to come, in the order of the plan: the Deploy workflow that copies a release's updater
-manifest into cadenway-ops, which serves it on `updates.<domain>`. How a release is cut and signed:
-[release](release.md).
+How a release is cut, signed and deployed, and how a deploy rolls back: [release](release.md).
 
 ## Architectural ownership
 
@@ -219,8 +219,8 @@ false`). It shows nothing while the `notifications` setting is off. It keeps the
   share a key, so a production shell refuses a staging package. Each environment's build reads its
   own feed, `updates.<domain>` of its `app.<domain>`, which a Rust test checks.
 - The shell declares the oldest web application its bridge works with, `cadenway.requires-webapp`
-  in `package.json` (0.4.0, the first release with the update port); the Deploy workflow will
-  refuse an environment whose web application is older.
+  in `package.json` (0.4.0, the first release with the update port); the Deploy workflow refuses
+  an environment whose web application (`WEBAPP_VERSION` in cadenway-ops) is older.
 
 ## Cross-repository changes
 

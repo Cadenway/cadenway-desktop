@@ -45,7 +45,8 @@ jobs:
       # web application's DesktopBridge port at the commit bridge/contract/webapp/source.json pins.
       - run: pnpm test:bridge
       - run: pnpm test:contract
-      # The asset naming, updater manifests, checksums and signing configuration of release.yml.
+      # The asset naming, updater manifests, checksums and signing configuration of release.yml,
+      # and the release, manifest and web application checks of deploy.yml.
       - run: pnpm test:release
       # Type-checks the bridge, compiles it for the shell to embed, then runs clippy.
       - run: pnpm lint

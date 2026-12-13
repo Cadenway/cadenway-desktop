@@ -47,7 +47,7 @@ pnpm test            # the bridge's build, then cargo test
 pnpm test:fallback
 pnpm test:bridge     # the init script in a sandboxed page
 pnpm test:contract   # the init script against the web application's DesktopBridge port
-pnpm test:release    # the release's asset names, updater manifests, checksums, signing configuration
+pnpm test:release    # release.yml's assets, manifests, checksums, signing; deploy.yml's checks
 pnpm tauri build --debug --no-bundle
 pnpm tauri build --debug --no-bundle --config src-tauri/tauri.production.conf.json
 pnpm tauri build --debug --no-bundle --config src-tauri/tauri.dev.conf.json
@@ -78,8 +78,8 @@ Branch from `main` (`<type>/<kebab-description>`), commit with Conventional Comm
 request that squash-merges after review and green CI. release-please opens the release pull request
 and bumps the version in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`
 together; its merge tags the release, and the release workflow builds, signs and publishes it:
-see [release](release.md). The Deploy workflow, which offers a released version to installed
-applications, comes with the next step of the plan.
+see [release](release.md). The Deploy workflow, run by hand, offers a released version to the
+installed applications of one environment ([deploying](release.md#deploying-and-rolling-back)).
 
 No local build has an updater: the updater's configuration and public key come from the release
 workflow alone (`tauri.updater.conf.json`, `tauri.production.updater.conf.json` and the
