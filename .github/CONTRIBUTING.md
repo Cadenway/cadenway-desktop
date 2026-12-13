@@ -60,7 +60,7 @@ Refs: CAD-482
 Each repository ships alone. The desktop sign-in lands in this order, each step only adding to the
 previous one: `cadenway-api-contracts`, `cadenway-identity-service`, `cadenway-api-gateway`,
 `cadenway-webapp` (its desktop sign-in pages), then this repository. The update feed is served by
-`cadenway-ops`, which this repository's Deploy workflow writes the manifest into.
+`cadenway-ops`, which this repository's Deploy workflow copies each release's manifest into.
 
 Never import another repository's sources and never use a `file:` or `link:` dependency.
 
@@ -79,9 +79,11 @@ The checks run in CI on every pull request; report in the pull request the ones 
 ## Releases and deployment
 
 release-please opens a release pull request from the commits; merging it tags the version and
-creates the GitHub release. Building, signing and publishing the installers, and the Deploy workflow
-that writes `environments/<env>/desktop/update.json` into `cadenway-ops` (which offers the version to
-installed applications), arrive in later pull requests. Never tag, publish or push to `main` by hand.
+creates the GitHub release as a draft, which the release workflow fills with the signed installers,
+the updater manifests, `SHA256SUMS` and its signature, then publishes once every build succeeded
+([release](../docs/release.md)). The Deploy workflow that writes `environments/<env>/desktop/update.json`
+into `cadenway-ops` (which offers the version to installed applications) arrives in a later pull
+request. Never tag, publish or push to `main` by hand.
 
 ## GitHub files
 

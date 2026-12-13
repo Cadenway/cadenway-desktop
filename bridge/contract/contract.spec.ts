@@ -59,7 +59,7 @@ interface ArgumentCases {
   readonly patches: readonly { readonly patch: unknown; readonly accepted: boolean }[];
 }
 
-/** The capabilities this shell offers; the update ones are not offered yet. */
+/** The capabilities every build offers. */
 const OFFERED = [
   'auth.begin-sign-in',
   'auth.take-verifier',
@@ -69,6 +69,12 @@ const OFFERED = [
   'preferences.write',
   'shell.open-external',
 ];
+
+/** The capabilities only the builds that update themselves add. */
+const UPDATES = ['update.check', 'update.on-ready', 'update.restart'];
+
+/** Lets the page's pending promises run. */
+const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
 /** The settings a shell answers, as the Rust `preferences` module serializes them. */
 const SETTINGS = { notifications: true, badge: true, closeToTray: true, launchAtLogin: false };
@@ -135,7 +141,7 @@ test('the copied port is the pinned commit of the web application, byte for byte
   }
 });
 
-test('the web application detects the bridge, its version and the capabilities offered', async () => {
+test('a build without an updater offers no update capability', async () => {
   const page = await loadPage();
   assert.equal(DESKTOP_GLOBAL, 'cadenwayDesktop');
   const bridge = detectDesktopBridge(page.window);
@@ -157,6 +163,99 @@ test('the web application detects the bridge, its version and the capabilities o
   assert.equal(typeof bridge.onUpdateReady(() => undefined), 'function');
   await assert.rejects(bridge.restartToUpdate());
   assert.equal(page.calls.length, 0);
+});
+
+test('a build that updates itself offers the three update capabilities the port knows', async () => {
+  const page = await loadPage({ updates: true });
+  const bridge = detectDesktopBridge(page.window);
+  const known = Object.keys(DESKTOP_CAPABILITY_METHODS);
+  const offered = [...OFFERED, ...UPDATES].sort();
+  assert.ok(offered.every((capability) => known.includes(capability)));
+  assert.deepEqual([...bridge.capabilities].sort(), offered);
+  for (const capability of UPDATES) {
+    assert.equal(bridge.supports(capability as never), true, capability);
+  }
+  assert.equal(page.calls.length, 0);
+});
+
+test('onUpdateReady reaches the port listener once per ready update, late listeners included', async () => {
+  const waits: { seen: unknown; resolve: (answer: unknown) => void }[] = [];
+  const page = await loadPage({
+    updates: true,
+    respond: (command, args) =>
+      command === 'await_update'
+        ? new Promise((resolve) => waits.push({ seen: args?.['seen'], resolve }))
+        : undefined,
+  });
+  const bridge = detectDesktopBridge(page.window);
+  const heard: string[] = [];
+  const stop = bridge.onUpdateReady(({ version }) => heard.push(version));
+  assert.equal(typeof stop, 'function');
+  await settle();
+  waits[0]?.resolve({ version: '1.4.0' });
+  await settle();
+  assert.deepEqual(heard, ['1.4.0']);
+  const late: string[] = [];
+  bridge.onUpdateReady(({ version }) => late.push(version));
+  await settle();
+  assert.deepEqual(late, ['1.4.0']);
+  // Unsubscribing through the port stops the listener; the port's relay checks the version too.
+  stop();
+  stop();
+  waits[1]?.resolve({ version: '1.3.9' });
+  await settle();
+  assert.deepEqual(heard, ['1.4.0']);
+  assert.deepEqual(late, ['1.4.0', '1.3.9']);
+  assert.deepEqual(
+    page.calls.map(({ command, args }) => [command, args?.['seen']]),
+    [
+      ['await_update', null],
+      ['await_update', '1.4.0'],
+      ['await_update', '1.3.9'],
+    ],
+  );
+});
+
+test('checkForUpdates and restartToUpdate reach the shell through the port', async () => {
+  const checks: unknown[] = ['ready', 'later'];
+  const page = await loadPage({
+    updates: true,
+    respond: (command) => {
+      if (command === 'check_for_updates') {
+        const answer = checks.shift();
+        if (answer === undefined) throw { reason: 'unavailable' };
+        return answer;
+      }
+      if (command === 'restart_to_update' && checks.length === 0) throw { reason: 'refused' };
+      return undefined;
+    },
+  });
+  const bridge = detectDesktopBridge(page.window);
+  await bridge.restartToUpdate();
+  assert.equal(await bridge.checkForUpdates(), 'ready');
+  assert.equal(await bridge.checkForUpdates(), 'unavailable');
+  // A refusal of the shell reads as unavailable; a refused restart rejects.
+  assert.equal(await bridge.checkForUpdates(), 'unavailable');
+  await assert.rejects(bridge.restartToUpdate());
+  assert.deepEqual(
+    page.calls.map(({ command, args }) => [command, args]),
+    [
+      ['restart_to_update', { token: TOKEN }],
+      ['check_for_updates', { token: TOKEN }],
+      ['check_for_updates', { token: TOKEN }],
+      ['check_for_updates', { token: TOKEN }],
+      ['restart_to_update', { token: TOKEN }],
+    ],
+  );
+});
+
+test('the shell declares the web application its bridge needs', async () => {
+  const manifest = JSON.parse(
+    await readFile(new URL('../../package.json', import.meta.url), 'utf8'),
+  ) as { cadenway?: Record<string, unknown> };
+  // The first release of the web application with the update port (cadenway-webapp 0.4.0, which
+  // ships the commit source.json pins); the Deploy workflow refuses an older one beside it.
+  assert.deepEqual(manifest.cadenway, { 'requires-webapp': '0.4.0' });
 });
 
 test('the web application sees no bridge on another origin', async () => {

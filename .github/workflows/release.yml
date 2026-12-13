@@ -1,10 +1,20 @@
 name: Release
 
-# release-please keeps a release pull request open from the Conventional Commits on main. Merging it
-# tags vX.Y.Z and creates the GitHub release, with the version written into package.json,
-# src-tauri/Cargo.toml, src-tauri/Cargo.lock and both Tauri configurations. Building, signing and
-# attaching the installers, and the Deploy workflow that offers a version to installed applications
-# through cadenway-ops, arrive in later pull requests: a release offers nothing by itself.
+# release-please keeps a release pull request open from the Conventional Commits on main, with the
+# version written into package.json, src-tauri/Cargo.toml and src-tauri/Cargo.lock. Merging it
+# tags vX.Y.Z and creates the GitHub release as a draft; this workflow then builds the staging and
+# production shells for macOS (Apple silicon and Intel), Windows and Linux from the released
+# commit, signs them (Apple Developer ID with notarization, Azure Artifact Signing, each
+# environment's updater key), verifies every updater signature, writes the updater manifest of each
+# environment, SHA256SUMS and its GPG signature, attests their provenance, uploads exactly those
+# bytes and publishes the release only once every job succeeded: a release is complete or stays a
+# draft. A release offers nothing to installed applications: the Deploy workflow writes a released
+# version into cadenway-ops, by hand. See docs/release.md.
+#
+# Secrets live in two environments that only main may use: `release`, and
+# `release-windows-signing`, the only one whose jobs may obtain the Azure token that signs. When a
+# release is due, the first jobs check both, and release-please creates a release only after they
+# passed; otherwise it only maintains the release pull request.
 on:
   push:
     branches: [main]
@@ -12,18 +22,185 @@ on:
 # Each job states the permissions it needs.
 permissions: {}
 
+# One release run at a time; a newer push waits instead of cancelling a release under way.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  preflight:
+    name: Release prerequisites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      pull-requests: read
+    outputs:
+      due: ${{ steps.due.outputs.due }}
+    steps:
+      # A merged release pull request that release-please has not released yet keeps the label
+      # `autorelease: pending`. Only a run that found one, and checked everything below, lets
+      # release-please create a release; a release pull request merged later is released by the
+      # run its own merge starts.
+      - name: Find a release to create
+        id: due
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          pending=$(gh pr list --repo "$REPOSITORY" --state merged --base main \
+            --label 'autorelease: pending' --json number --jq length)
+          if [[ $pending == 0 ]]; then
+            echo "due=false" >>"$GITHUB_OUTPUT"
+            echo "No release to create: only the release pull request is maintained."
+          else
+            echo "due=true" >>"$GITHUB_OUTPUT"
+          fi
+      # Presence and shape only: no value is printed, only the names of what is wrong.
+      - name: Check the secrets and variables of the release environment
+        if: steps.due.outputs.due == 'true'
+        env:
+          CADENWAY_DEPLOY_APP_CLIENT_ID: ${{ vars.CADENWAY_DEPLOY_APP_CLIENT_ID }}
+          CADENWAY_DEPLOY_APP_PRIVATE_KEY: ${{ secrets.CADENWAY_DEPLOY_APP_PRIVATE_KEY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ vars.APPLE_API_KEY }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_STAGING: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_STAGING }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD_STAGING: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD_STAGING }}
+          TAURI_SIGNING_PRIVATE_KEY_PRODUCTION: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PRODUCTION }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD_PRODUCTION: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD_PRODUCTION }}
+          GPG_RELEASE_KEY_FINGERPRINT: ${{ vars.GPG_RELEASE_KEY_FINGERPRINT }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in \
+            CADENWAY_DEPLOY_APP_CLIENT_ID CADENWAY_DEPLOY_APP_PRIVATE_KEY \
+            APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+            APPLE_API_ISSUER APPLE_API_KEY APPLE_API_PRIVATE_KEY \
+            TAURI_SIGNING_PRIVATE_KEY_STAGING TAURI_SIGNING_PRIVATE_KEY_PASSWORD_STAGING \
+            TAURI_SIGNING_PRIVATE_KEY_PRODUCTION TAURI_SIGNING_PRIVATE_KEY_PASSWORD_PRODUCTION \
+            GPG_RELEASE_KEY_FINGERPRINT GPG_PRIVATE_KEY GPG_PASSPHRASE; do
+            value=${!name}
+            if [[ -z ${value//[[:space:]]/} ]]; then
+              missing+=("$name")
+            fi
+          done
+          if ((${#missing[@]} > 0)); then
+            echo "::error::A release is due but the release environment lacks: ${missing[*]}. Nothing was created; add them (docs/release.md) and re-run this workflow."
+            exit 1
+          fi
+          # The shape of the variables, which are not secret; values are still not printed.
+          wrong=()
+          [[ $APPLE_SIGNING_IDENTITY == "Developer ID Application: "* ]] ||
+            wrong+=(APPLE_SIGNING_IDENTITY)
+          [[ $APPLE_API_ISSUER =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] ||
+            wrong+=(APPLE_API_ISSUER)
+          [[ $APPLE_API_KEY =~ ^[A-Z0-9]{10}$ ]] || wrong+=(APPLE_API_KEY)
+          [[ $GPG_RELEASE_KEY_FINGERPRINT =~ ^[0-9A-F]{40}$ ]] || wrong+=(GPG_RELEASE_KEY_FINGERPRINT)
+          [[ $TAURI_SIGNING_PRIVATE_KEY_STAGING != "$TAURI_SIGNING_PRIVATE_KEY_PRODUCTION" ]] ||
+            wrong+=(TAURI_SIGNING_PRIVATE_KEY_STAGING TAURI_SIGNING_PRIVATE_KEY_PRODUCTION)
+          if ((${#wrong[@]} > 0)); then
+            echo "::error::These values of the release environment are malformed: ${wrong[*]} (docs/release.md)."
+            exit 1
+          fi
+          echo "Every secret and variable of the release environment is present."
+      # The updater public keys are repository variables, read by both environments. The check
+      # runs the pushed commit's script with a read-only token.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.due.outputs.due == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.due.outputs.due == 'true'
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Check the updater public keys
+        if: steps.due.outputs.due == 'true'
+        env:
+          TAURI_UPDATER_PUBKEY_STAGING: ${{ vars.TAURI_UPDATER_PUBKEY_STAGING }}
+          TAURI_UPDATER_PUBKEY_PRODUCTION: ${{ vars.TAURI_UPDATER_PUBKEY_PRODUCTION }}
+          TAURI_UPDATER_NEXT_PUBKEY_STAGING: ${{ vars.TAURI_UPDATER_NEXT_PUBKEY_STAGING }}
+          TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION: ${{ vars.TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION }}
+        run: node .github/workflows/release-assets.mjs check-keys
+
+  preflight-windows:
+    name: Windows signing prerequisites
+    needs: preflight
+    if: needs.preflight.outputs.due == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: release-windows-signing
+    permissions: {}
+    steps:
+      - name: Check the secrets and variables of the Windows signing environment
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          AZURE_ARTIFACT_SIGNING_ACCOUNT: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          AZURE_ARTIFACT_SIGNING_PROFILE: ${{ vars.AZURE_ARTIFACT_SIGNING_PROFILE }}
+          TAURI_SIGNING_PRIVATE_KEY_STAGING: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_STAGING }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD_STAGING: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD_STAGING }}
+          TAURI_SIGNING_PRIVATE_KEY_PRODUCTION: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PRODUCTION }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD_PRODUCTION: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD_PRODUCTION }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in \
+            AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_ARTIFACT_SIGNING_ENDPOINT \
+            AZURE_ARTIFACT_SIGNING_ACCOUNT AZURE_ARTIFACT_SIGNING_PROFILE \
+            TAURI_SIGNING_PRIVATE_KEY_STAGING TAURI_SIGNING_PRIVATE_KEY_PASSWORD_STAGING \
+            TAURI_SIGNING_PRIVATE_KEY_PRODUCTION TAURI_SIGNING_PRIVATE_KEY_PASSWORD_PRODUCTION; do
+            value=${!name}
+            if [[ -z ${value//[[:space:]]/} ]]; then
+              missing+=("$name")
+            fi
+          done
+          if ((${#missing[@]} > 0)); then
+            echo "::error::A release is due but the release-windows-signing environment lacks: ${missing[*]}. Nothing was created; add them (docs/release.md) and re-run this workflow."
+            exit 1
+          fi
+          wrong=()
+          for name in AZURE_CLIENT_ID AZURE_TENANT_ID; do
+            [[ ${!name} =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] ||
+              wrong+=("$name")
+          done
+          [[ $AZURE_ARTIFACT_SIGNING_ENDPOINT =~ ^https://[a-z0-9]+\.codesigning\.azure\.net/?$ ]] ||
+            wrong+=(AZURE_ARTIFACT_SIGNING_ENDPOINT)
+          [[ $TAURI_SIGNING_PRIVATE_KEY_STAGING != "$TAURI_SIGNING_PRIVATE_KEY_PRODUCTION" ]] ||
+            wrong+=(TAURI_SIGNING_PRIVATE_KEY_STAGING TAURI_SIGNING_PRIVATE_KEY_PRODUCTION)
+          if ((${#wrong[@]} > 0)); then
+            echo "::error::These values of the release-windows-signing environment are malformed: ${wrong[*]} (docs/release.md)."
+            exit 1
+          fi
+          echo "Every secret and variable of the Windows signing environment is present."
+
   release-please:
     name: Release pull request
+    needs: [preflight, preflight-windows]
+    # The checks above passed, or no release was due and they were skipped.
+    if: >-
+      ${{ !cancelled() && needs.preflight.result == 'success' &&
+      (needs.preflight-windows.result == 'success' || needs.preflight-windows.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # The deploy app key is an environment secret that only main may use.
     environment: release
-    concurrency:
-      group: release-please
-      cancel-in-progress: false
     permissions:
       contents: read
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      id: ${{ steps.release.outputs.id }}
+      version: ${{ steps.release.outputs.version }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      sha: ${{ steps.release.outputs.sha }}
     steps:
       # The release pull request is opened by the Cadenway deploy app, not GITHUB_TOKEN, so the CI
       # of that pull request runs and the merge of a release triggers the next workflows.
@@ -35,8 +212,573 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-issues: write
+      # release-please-config.json: the release is a draft, its tag created at once. A GitHub
+      # release is created only by a run whose prerequisites were found due and checked.
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        id: release
         with:
           token: ${{ steps.app-token.outputs.token }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+          skip-github-release: ${{ needs.preflight.outputs.due != 'true' || needs.preflight-windows.result != 'success' }}
+
+  build:
+    name: Build (${{ matrix.environment }}, ${{ matrix.platform }})
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    environment: release
+    permissions:
+      contents: read
+    strategy:
+      # A release is complete or not published: one failed build makes the others useless.
+      fail-fast: true
+      matrix:
+        environment: [staging, production]
+        platform: [macos-aarch64, macos-x86_64, linux-x86_64]
+        include:
+          # One package per Mac architecture rather than a universal one: half the download for
+          # each user and each updater package, the manifest's darwin-aarch64 and darwin-x86_64
+          # entries, and both built on the Apple silicon runner (no Intel runner to depend on).
+          - platform: macos-aarch64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+          - platform: macos-x86_64
+            runner: macos-15
+            target: x86_64-apple-darwin
+            bundles: app,dmg
+          # The oldest glibc the AppImage then runs on.
+          - platform: linux-x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb,rpm
+          - environment: staging
+            configs: src-tauri/tauri.updater.conf.json
+          - environment: production
+            configs: src-tauri/tauri.production.conf.json src-tauri/tauri.production.updater.conf.json
+    defaults:
+      run:
+        shell: bash
+    env:
+      ENVIRONMENT: ${{ matrix.environment }}
+      PLATFORM: ${{ matrix.platform }}
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.release-please.outputs.version }}
+    steps:
+      # The released commit itself, not the tag, which could be moved since.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.sha }}
+          persist-credentials: false
+      # No dependency cache in a release: nothing restored from another run reaches a signed build.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - run: pnpm install --frozen-lockfile
+      - run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev \
+            patchelf libfuse2
+
+      # macOS: the App Store Connect API key notarizes; Tauri reads it from a file.
+      - name: Write the notarization key
+        if: runner.os == 'macOS'
+        env:
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/notarization/AuthKey.p8"
+          mkdir -p "$(dirname "$key")"
+          printf '%s\n' "$APPLE_API_PRIVATE_KEY" >"$key"
+          echo "APPLE_API_KEY_PATH=$key" >>"$GITHUB_ENV"
+
+      # The environment's updater public key, merged last into the build's configuration.
+      - name: Write the release configuration
+        env:
+          TAURI_UPDATER_PUBKEY_STAGING: ${{ vars.TAURI_UPDATER_PUBKEY_STAGING }}
+          TAURI_UPDATER_PUBKEY_PRODUCTION: ${{ vars.TAURI_UPDATER_PUBKEY_PRODUCTION }}
+          TAURI_UPDATER_NEXT_PUBKEY_STAGING: ${{ vars.TAURI_UPDATER_NEXT_PUBKEY_STAGING }}
+          TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION: ${{ vars.TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION }}
+        run: |
+          node .github/workflows/release-assets.mjs config \
+            "$RUNNER_TEMP/release.conf.json" "$ENVIRONMENT"
+
+      - name: Build, sign and notarize
+        env:
+          CONFIGS: ${{ matrix.configs }}
+          BUNDLES: ${{ matrix.bundles }}
+          # Only the environment's own updater key reaches its build.
+          STAGING_KEY: ${{ matrix.environment == 'staging' && secrets.TAURI_SIGNING_PRIVATE_KEY_STAGING || '' }}
+          STAGING_PASSWORD: ${{ matrix.environment == 'staging' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD_STAGING || '' }}
+          PRODUCTION_KEY: ${{ matrix.environment == 'production' && secrets.TAURI_SIGNING_PRIVATE_KEY_PRODUCTION || '' }}
+          PRODUCTION_PASSWORD: ${{ matrix.environment == 'production' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD_PRODUCTION || '' }}
+          # The Apple material reaches the macOS builds only.
+          APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && vars.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_API_ISSUER: ${{ runner.os == 'macOS' && vars.APPLE_API_ISSUER || '' }}
+          APPLE_API_KEY: ${{ runner.os == 'macOS' && vars.APPLE_API_KEY || '' }}
+        run: |
+          set -euo pipefail
+          case $ENVIRONMENT in
+            staging) TAURI_SIGNING_PRIVATE_KEY=$STAGING_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$STAGING_PASSWORD ;;
+            production) TAURI_SIGNING_PRIVATE_KEY=$PRODUCTION_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$PRODUCTION_PASSWORD ;;
+          esac
+          unset STAGING_KEY STAGING_PASSWORD PRODUCTION_KEY PRODUCTION_PASSWORD
+          [[ -n ${TAURI_SIGNING_PRIVATE_KEY:-} ]] || { echo "::error::no updater key for $ENVIRONMENT"; exit 1; }
+          export TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+          args=()
+          for file in $CONFIGS; do
+            args+=(--config "$file")
+          done
+          pnpm tauri build --ci --target "$TARGET" --bundles "$BUNDLES" \
+            "${args[@]}" --config "$RUNNER_TEMP/release.conf.json"
+
+      - name: Check the macOS signature and notarization
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apps=("src-tauri/target/$TARGET/release/bundle/macos/"*.app)
+          [[ ${#apps[@]} == 1 ]] || { echo "::error::expected one application"; exit 1; }
+          codesign --verify --deep --strict --verbose=2 "${apps[0]}"
+          xcrun stapler validate "${apps[0]}"
+          spctl --assess --type execute --verbose "${apps[0]}"
+
+      - name: Collect the assets
+        run: |
+          node .github/workflows/release-assets.mjs collect \
+            "src-tauri/target/$TARGET/release/bundle" "$RUNNER_TEMP/assets" \
+            "$ENVIRONMENT" "$VERSION" "$PLATFORM"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: assets-${{ matrix.environment }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/assets/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove the signing material
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/notarization" "$RUNNER_TEMP/release.conf.json"
+
+  # Windows apart: only its jobs run in release-windows-signing, the environment the Azure
+  # federated credential trusts, and only they may mint the OpenID Connect token that signs.
+  build-windows:
+    name: Build (${{ matrix.environment }}, windows-x86_64)
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    environment: release-windows-signing
+    permissions:
+      contents: read
+      # azure/login exchanges the job's OpenID Connect token for Artifact Signing.
+      id-token: write
+    strategy:
+      fail-fast: true
+      matrix:
+        environment: [staging, production]
+        include:
+          - environment: staging
+            configs: src-tauri/tauri.updater.conf.json
+            binary: cadenway-desktop-staging
+          - environment: production
+            configs: src-tauri/tauri.production.conf.json src-tauri/tauri.production.updater.conf.json
+            binary: cadenway-desktop
+    defaults:
+      run:
+        shell: bash
+    env:
+      ENVIRONMENT: ${{ matrix.environment }}
+      PLATFORM: windows-x86_64
+      TARGET: x86_64-pc-windows-msvc
+      VERSION: ${{ needs.release-please.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - run: pnpm install --frozen-lockfile
+      - run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+
+      # Azure Artifact Signing through signtool, authenticated by the job's OpenID Connect token
+      # (a federated credential of the app registration), never a client secret.
+      - name: Sign in to Azure
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Set up Artifact Signing
+        shell: pwsh
+        env:
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          AZURE_ARTIFACT_SIGNING_ACCOUNT: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          AZURE_ARTIFACT_SIGNING_PROFILE: ${{ vars.AZURE_ARTIFACT_SIGNING_PROFILE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signing = Join-Path $env:RUNNER_TEMP 'artifact-signing'
+          # Microsoft's client library for signtool, at a pinned version from nuget.org.
+          nuget install Microsoft.ArtifactSigning.Client -Version 1.0.151 -OutputDirectory $signing -NonInteractive
+          if ($LASTEXITCODE -ne 0) { throw 'the Artifact Signing client could not be installed' }
+          $dlib = @(Get-ChildItem $signing -Recurse -Filter Azure.CodeSigning.Dlib.dll |
+            Where-Object { $_.Directory.Name -eq 'x64' })
+          if ($dlib.Count -ne 1) { throw "expected one x64 Azure.CodeSigning.Dlib.dll, found $($dlib.Count)" }
+          # The newest signtool of the Windows SDK; the client needs 10.0.22621.755 or later.
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' |
+            Sort-Object { [version]$_.Directory.Parent.Name } | Select-Object -Last 1
+          if ($null -eq $signtool -or [version]$signtool.Directory.Parent.Name -lt [version]'10.0.22621.0') {
+            throw 'no signtool of Windows SDK 10.0.22621 or later'
+          }
+          $metadata = Join-Path $signing 'metadata.json'
+          node .github/workflows/release-assets.mjs signing-metadata $metadata
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "SIGNTOOL=$($signtool.FullName)" >> $env:GITHUB_ENV
+          "ARTIFACT_SIGNING_DLIB=$($dlib[0].FullName)" >> $env:GITHUB_ENV
+          "ARTIFACT_SIGNING_METADATA=$metadata" >> $env:GITHUB_ENV
+
+      # The environment's updater public key and the sign command, merged last into the build's
+      # configuration.
+      - name: Write the release configuration
+        env:
+          TAURI_UPDATER_PUBKEY_STAGING: ${{ vars.TAURI_UPDATER_PUBKEY_STAGING }}
+          TAURI_UPDATER_PUBKEY_PRODUCTION: ${{ vars.TAURI_UPDATER_PUBKEY_PRODUCTION }}
+          TAURI_UPDATER_NEXT_PUBKEY_STAGING: ${{ vars.TAURI_UPDATER_NEXT_PUBKEY_STAGING }}
+          TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION: ${{ vars.TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION }}
+        run: |
+          node .github/workflows/release-assets.mjs config \
+            "$RUNNER_TEMP/release.conf.json" "$ENVIRONMENT"
+
+      - name: Build and sign
+        env:
+          CONFIGS: ${{ matrix.configs }}
+          # Only the environment's own updater key reaches its build.
+          STAGING_KEY: ${{ matrix.environment == 'staging' && secrets.TAURI_SIGNING_PRIVATE_KEY_STAGING || '' }}
+          STAGING_PASSWORD: ${{ matrix.environment == 'staging' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD_STAGING || '' }}
+          PRODUCTION_KEY: ${{ matrix.environment == 'production' && secrets.TAURI_SIGNING_PRIVATE_KEY_PRODUCTION || '' }}
+          PRODUCTION_PASSWORD: ${{ matrix.environment == 'production' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD_PRODUCTION || '' }}
+        run: |
+          set -euo pipefail
+          case $ENVIRONMENT in
+            staging) TAURI_SIGNING_PRIVATE_KEY=$STAGING_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$STAGING_PASSWORD ;;
+            production) TAURI_SIGNING_PRIVATE_KEY=$PRODUCTION_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$PRODUCTION_PASSWORD ;;
+          esac
+          unset STAGING_KEY STAGING_PASSWORD PRODUCTION_KEY PRODUCTION_PASSWORD
+          [[ -n ${TAURI_SIGNING_PRIVATE_KEY:-} ]] || { echo "::error::no updater key for $ENVIRONMENT"; exit 1; }
+          export TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+          args=()
+          for file in $CONFIGS; do
+            args+=(--config "$file")
+          done
+          pnpm tauri build --ci --target "$TARGET" --bundles nsis,msi \
+            "${args[@]}" --config "$RUNNER_TEMP/release.conf.json"
+
+      # The installers as users get them, and the application inside each: the executable left in
+      # the Cargo output is the unsigned one the bundler restores, so it proves nothing.
+      - name: Check the Windows signatures
+        shell: pwsh
+        env:
+          BINARY: ${{ matrix.binary }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundle = "src-tauri/target/$env:TARGET/release/bundle"
+          $setup = @(Get-ChildItem "$bundle/nsis/*-setup.exe")
+          $msi = @(Get-ChildItem "$bundle/msi/*.msi")
+          if ($setup.Count -ne 1 -or $msi.Count -ne 1) { throw 'expected one NSIS installer and one MSI' }
+          function Assert-Signed($file) {
+            $signature = Get-AuthenticodeSignature $file.FullName
+            if ($signature.Status -ne 'Valid') { throw "$($file.Name): $($signature.Status)" }
+            Write-Output "$($file.Name): signed by $($signature.SignerCertificate.Subject)"
+          }
+          Assert-Signed $setup[0]
+          Assert-Signed $msi[0]
+          $extracted = Join-Path $env:RUNNER_TEMP 'extracted'
+          # The MSI's files, through an administrative installation (nothing is installed).
+          $administrative = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
+            '/a', "`"$($msi[0].FullName)`"", '/qn', "TARGETDIR=`"$extracted\msi`"")
+          if ($administrative.ExitCode -ne 0) { throw "msiexec /a failed: $($administrative.ExitCode)" }
+          # The NSIS installer's files, with the runner's 7-Zip.
+          if ($null -eq (Get-Command 7z -ErrorAction SilentlyContinue)) { throw '7-Zip is not on the runner' }
+          & 7z x $setup[0].FullName "-o$extracted\nsis" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7-Zip could not extract $($setup[0].Name)" }
+          foreach ($installer in 'msi', 'nsis') {
+            $application = @(Get-ChildItem "$extracted\$installer" -Recurse -Filter "$env:BINARY.exe")
+            if ($application.Count -ne 1) { throw "$installer`: expected one $env:BINARY.exe, found $($application.Count)" }
+            Assert-Signed $application[0]
+          }
+
+      - name: Collect the assets
+        run: |
+          node .github/workflows/release-assets.mjs collect \
+            "src-tauri/target/$TARGET/release/bundle" "$RUNNER_TEMP/assets" \
+            "$ENVIRONMENT" "$VERSION" "$PLATFORM"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: assets-${{ matrix.environment }}-windows-x86_64
+          path: ${{ runner.temp }}/assets/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove the signing material
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/artifact-signing" "$RUNNER_TEMP/extracted" "$RUNNER_TEMP/release.conf.json"
+          az logout || true
+
+  assemble:
+    name: Manifests, checksums, signature and provenance
+    needs: [release-please, build, build-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The GPG release key is an environment secret.
+    environment: release
+    permissions:
+      contents: read
+      # actions/attest-build-provenance.
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      REPOSITORY: ${{ github.repository }}
+      TAG: ${{ needs.release-please.outputs.tag_name }}
+      VERSION: ${{ needs.release-please.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: assets-*
+          path: ${{ runner.temp }}/assets
+          merge-multiple: true
+      # Every updater signature verified against its environment's key, then the manifest of each
+      # environment, which the Deploy workflow copies into cadenway-ops; its URLs are this
+      # release's assets.
+      - name: Verify the updater signatures and write the manifests
+        env:
+          TAURI_UPDATER_PUBKEY_STAGING: ${{ vars.TAURI_UPDATER_PUBKEY_STAGING }}
+          TAURI_UPDATER_PUBKEY_PRODUCTION: ${{ vars.TAURI_UPDATER_PUBKEY_PRODUCTION }}
+          TAURI_UPDATER_NEXT_PUBKEY_STAGING: ${{ vars.TAURI_UPDATER_NEXT_PUBKEY_STAGING }}
+          TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION: ${{ vars.TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION }}
+        run: |
+          set -euo pipefail
+          assets="$RUNNER_TEMP/assets"
+          date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          for environment in staging production; do
+            node .github/workflows/release-assets.mjs manifest "$assets" "$environment" "$VERSION" \
+              "https://github.com/$REPOSITORY/releases/download/$TAG/" "$date"
+          done
+          node .github/workflows/release-assets.mjs checksums "$assets"
+      # The release key goes into a keyring made for this step and removed with it.
+      - name: Sign SHA256SUMS
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          GPG_RELEASE_KEY_FINGERPRINT: ${{ vars.GPG_RELEASE_KEY_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          assets="$RUNNER_TEMP/assets"
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          trap 'gpgconf --kill all >/dev/null 2>&1 || true; rm -rf "$GNUPGHOME"' EXIT
+          chmod 700 "$GNUPGHOME"
+          gpg --batch --quiet --import <<<"$GPG_PRIVATE_KEY"
+          gpg --batch --quiet --pinentry-mode loopback --passphrase-fd 3 \
+            --local-user "$GPG_RELEASE_KEY_FINGERPRINT" --armor --detach-sign \
+            --output "$assets/SHA256SUMS.asc" "$assets/SHA256SUMS" 3<<<"$GPG_PASSPHRASE"
+          gpg --batch --status-fd 1 --verify "$assets/SHA256SUMS.asc" "$assets/SHA256SUMS" 2>/dev/null |
+            grep -Eq "^\[GNUPG:\] VALIDSIG .*\b${GPG_RELEASE_KEY_FINGERPRINT}\b" || {
+            echo "::error::SHA256SUMS.asc is not a valid signature of the release key"
+            exit 1
+          }
+      # From here on these bytes are the release: the upload and the publication compare against
+      # their digests.
+      - name: Check the release is complete and record its digests
+        run: |
+          set -euo pipefail
+          assets="$RUNNER_TEMP/assets"
+          (cd "$assets" && sha256sum --check --quiet SHA256SUMS)
+          node .github/workflows/release-assets.mjs check "$assets" "$VERSION"
+          mkdir -p "$RUNNER_TEMP/digests"
+          node .github/workflows/release-assets.mjs digests "$assets" "$RUNNER_TEMP/digests/release-digests.json"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/assets/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/assets/
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-digests
+          path: ${{ runner.temp }}/digests/release-digests.json
+          if-no-files-found: error
+          retention-days: 30
+
+  # Apart from the assembly, so a failed upload is retried with exactly the bytes it signed.
+  upload:
+    name: Upload to the draft release
+    needs: [release-please, assemble]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      # Uploads the assets to the draft release.
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_ID: ${{ needs.release-please.outputs.id }}
+      REPOSITORY: ${{ github.repository }}
+      TAG: ${{ needs.release-please.outputs.tag_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/assets
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-digests
+          path: ${{ runner.temp }}/digests
+      # Only to the draft. An asset already attached with the same bytes is kept, one with other
+      # bytes fails the job: a published asset is never replaced.
+      - name: Upload the assets to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          assets="$RUNNER_TEMP/assets"
+          node .github/workflows/release-assets.mjs verify-digests "$assets" \
+            "$RUNNER_TEMP/digests/release-digests.json"
+          release=$(gh api "repos/$REPOSITORY/releases/$RELEASE_ID")
+          [[ $(jq -r .draft <<<"$release") == true && $(jq -r .tag_name <<<"$release") == "$TAG" ]] || {
+            echo "::error::release $TAG is not the draft release-please created"
+            exit 1
+          }
+          uploaded=$(gh api --paginate "repos/$REPOSITORY/releases/$RELEASE_ID/assets" \
+            --jq '.[] | [.name, (.digest // "")] | @tsv')
+          for file in "$assets"/*; do
+            name=$(basename "$file")
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            existing=$(awk -F'\t' -v name="$name" '$1 == name { print $2 }' <<<"$uploaded")
+            if [[ -n $existing ]]; then
+              [[ $existing == "$digest" ]] || {
+                echo "::error::$name is already attached with other content"
+                exit 1
+              }
+              echo "$name: already attached"
+              continue
+            fi
+            curl --silent --show-error --fail-with-body --retry 3 \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+              --data-binary "@$file" \
+              "https://uploads.github.com/repos/$REPOSITORY/releases/$RELEASE_ID/assets?name=$name" \
+              >/dev/null
+            echo "$name: attached"
+          done
+
+  publish:
+    name: Publish the release
+    needs: [release-please, build, build-windows, assemble, upload]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_ID: ${{ needs.release-please.outputs.id }}
+      RELEASE_SHA: ${{ needs.release-please.outputs.sha }}
+      REPOSITORY: ${{ github.repository }}
+      TAG: ${{ needs.release-please.outputs.tag_name }}
+      VERSION: ${{ needs.release-please.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-digests
+          path: ${{ runner.temp }}/digests
+      # Every job above succeeded (`needs`). The draft must hold exactly the assembled bytes, by
+      # GitHub's own digest of each asset (or the asset downloaded again when it gives none).
+      - name: Check the draft holds exactly the assembled assets
+        run: |
+          set -euo pipefail
+          listed="$RUNNER_TEMP/assets.tsv"
+          checked="$RUNNER_TEMP/assets.jsonl"
+          [[ $(gh api "repos/$REPOSITORY/releases/$RELEASE_ID" --jq .draft) == true ]] || {
+            echo "::error::release $TAG is no longer a draft"
+            exit 1
+          }
+          gh api --paginate "repos/$REPOSITORY/releases/$RELEASE_ID/assets" \
+            --jq '.[] | [.id, .name, .state, (.digest // "")] | @tsv' >"$listed"
+          : >"$checked"
+          while IFS=$'\t' read -r id name state digest; do
+            [[ $state == uploaded ]] || { echo "::error::an asset is $state"; exit 1; }
+            if [[ -z $digest ]]; then
+              digest="sha256:$(gh api -H 'Accept: application/octet-stream' \
+                "repos/$REPOSITORY/releases/assets/$id" | sha256sum | cut -d' ' -f1)"
+            fi
+            jq -nc --arg name "$name" --arg digest "$digest" '{name: $name, digest: $digest}' >>"$checked"
+          done <"$listed"
+          jq -s . "$checked" >"$RUNNER_TEMP/assets.json"
+          node .github/workflows/release-assets.mjs check-digests "$VERSION" \
+            "$RUNNER_TEMP/digests/release-digests.json" "$RUNNER_TEMP/assets.json"
+      # Immediately before publication: the tag still names the released commit.
+      - name: Publish
+        run: |
+          set -euo pipefail
+          ref=$(gh api "repos/$REPOSITORY/git/ref/tags/$TAG")
+          commit=$(jq -r .object.sha <<<"$ref")
+          if [[ $(jq -r .object.type <<<"$ref") == tag ]]; then
+            commit=$(gh api "repos/$REPOSITORY/git/tags/$commit" --jq .object.sha)
+          fi
+          [[ $commit == "$RELEASE_SHA" ]] || {
+            echo "::error::$TAG no longer points at the released commit"
+            exit 1
+          }
+          gh api --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
+            -F draft=false -f make_latest=true >/dev/null
+          echo "Published $TAG."

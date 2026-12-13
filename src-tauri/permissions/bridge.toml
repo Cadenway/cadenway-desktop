@@ -1,10 +1,18 @@
-# What the web application's page may call: the seven commands behind window.cadenwayDesktop, and
-# nothing else. Only capabilities/remote-app*.json grant this set, to the build's application
-# origin; src-tauri/src/bridge.rs checks the token, the calling window and origin, and every
-# argument again. No plugin permission is in it: notifications, the badge, the tray, the login
-# item, the global shortcut and the settings store are driven from Rust.
+# What the web application's page may call: the seven commands behind window.cadenwayDesktop, the
+# three update commands in the builds that update themselves, and nothing else. Only
+# capabilities/remote-app*.json grant these sets, to the build's application origin; the `-updates`
+# capabilities are listed only by the release workflow's configurations (tauri.updater.conf.json,
+# tauri.production.updater.conf.json). src-tauri/src/bridge.rs checks the token, the calling window
+# and origin, and every argument again. No plugin permission is in them: notifications, the badge,
+# the tray, the login item, the global shortcut, the settings store and the updater are driven from
+# Rust.
 
 [[set]]
 identifier = "bridge"
 description = "The commands of the window.cadenwayDesktop bridge: start a sign-in through the browser, take its verifier once, open an https or mailto address outside, show a notification, set the icon's unread count, read and change the desktop settings."
 permissions = ["allow-begin-sign-in", "allow-take-verifier", "allow-open-external", "allow-notify", "allow-set-badge", "allow-get-preferences", "allow-set-preferences"]
+
+[[set]]
+identifier = "bridge-updates"
+description = "The update commands of the window.cadenwayDesktop bridge, in the builds that update themselves: wait for a downloaded update, restart to install it, check for one now."
+permissions = ["allow-await-update", "allow-restart-to-update", "allow-check-for-updates"]

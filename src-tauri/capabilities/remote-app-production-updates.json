@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "remote-app-production-updates",
+  "description": "In the production build of the release workflow only (tauri.production.updater.conf.json), the web application, on its own origin only, may also call the three update commands of the window.cadenwayDesktop bridge.",
+  "local": false,
+  "windows": ["main"],
+  "remote": {
+    "urls": ["https://app.cadenway.com/*"]
+  },
+  "permissions": ["bridge-updates"]
+}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-await-update"
+description = "Enables the await_update command without any pre-configured scope."
+commands.allow = ["await_update"]
+
+[[permission]]
+identifier = "deny-await-update"
+description = "Denies the await_update command without any pre-configured scope."
+commands.deny = ["await_update"]

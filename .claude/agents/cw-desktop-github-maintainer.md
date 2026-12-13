@@ -37,7 +37,7 @@ Not yours:
 
 1. Read `.claude/rules/github.md` before the first edit.
 2. Workflows: minimal `permissions:` per job, third-party actions pinned to a commit SHA with the version in a comment, event data through `env:`, no `pull_request_target`, no reusable workflow from another repository.
-3. The build matrix keeps Linux, Windows and macOS. Signing material stays in the `release` environment, reaches steps through `env:` only, and is never printed or uploaded. A workflow that offers a version through `cadenway-ops` uses the organization GitHub App token in a protected environment.
+3. The build matrix keeps Linux, Windows and macOS. Signing material stays in the `release` and `release-windows-signing` environments, reaches steps through `env:` only, and is never printed or uploaded. A workflow that offers a version through `cadenway-ops` uses the organization GitHub App token in a protected environment.
 4. Templates: the pull request template asks for the task id, the checks run and the impact; issue forms stay valid YAML.
 5. Keep the shared wording (code of conduct, security policy, templates) identical to the other repositories.
 
