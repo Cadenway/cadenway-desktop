@@ -17,7 +17,8 @@
 //     API lists them) are exactly the files SHA256SUMS lists, with GitHub's digest of each equal to
 //     its line; SHA256SUMS, SHA256SUMS.asc, release-metadata.json and update-<environment>.json are
 //     among them, and the directory's downloaded copies have GitHub's digest; the metadata names
-//     this version and commit, and a floor equal to the package.json of the commit; the manifest
+//     this version and commit, a floor equal to the package.json of the commit and a well-formed
+//     list of unsigned systems (any, Deploy does not depend on platform signing); the manifest
 //     is one cadenway-ops serves (the checks of its agent) for this version, every installer an
 //     asset of this release, every signature made with the key the metadata says signs the
 //     environment. Each pinned value given must be equal. Prints `name=value` lines: commit,
@@ -367,13 +368,13 @@ export function manifestKeyId(text) {
 
 /**
  * Reads release-metadata.json and checks it describes this release: its version, the commit the
- * tag names, a release version as the web application floor, and for each environment the key
- * ID that signs and the key IDs the shells embed.
+ * tag names, a release version as the web application floor, for each environment the key ID
+ * that signs and the key IDs the shells embed, and the systems whose installers are unsigned.
  *
  * @param {string} text
  * @param {string} version
  * @param {string} commit
- * @returns {{ version: string, commit: string, requiresWebapp: string, updaterKeys: Record<string, { signing: string, embedded: string[] }> }}
+ * @returns {{ version: string, commit: string, requiresWebapp: string, updaterKeys: Record<string, { signing: string, embedded: string[] }>, unsigned: string[] }}
  */
 export function checkMetadata(text, version, commit) {
   let metadata;
@@ -405,7 +406,37 @@ export function checkMetadata(text, version, commit) {
       throw new Error(`${METADATA} has no updater key IDs for ${environment}`);
     }
   }
+  unsignedSystems(metadata.unsigned);
   return metadata;
+}
+
+/** The systems whose platform signing a release may leave out (`DESKTOP_UNSIGNED_PLATFORMS`). */
+const UNSIGNED_SYSTEMS = ['macos', 'windows'];
+
+/**
+ * Checks the `unsigned` list of release-metadata.json: the systems whose installers carry no
+ * Developer ID and notarization (macOS) or Authenticode signature (Windows), sorted, each once,
+ * empty when every installer is signed. Deploy accepts either; the updater signatures it checks are
+ * the same.
+ *
+ * @param {unknown} unsigned
+ * @returns {string[]}
+ */
+function unsignedSystems(unsigned) {
+  if (
+    !Array.isArray(unsigned) ||
+    !unsigned.every(
+      (system, index) =>
+        UNSIGNED_SYSTEMS.includes(system) &&
+        (index === 0 ||
+          UNSIGNED_SYSTEMS.indexOf(unsigned[index - 1]) < UNSIGNED_SYSTEMS.indexOf(system)),
+    )
+  ) {
+    throw new Error(
+      `the unsigned of ${METADATA} is not a sorted list of ${UNSIGNED_SYSTEMS.join(' and ')}, each once`,
+    );
+  }
+  return unsigned;
 }
 
 /**
