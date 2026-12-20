@@ -4,6 +4,10 @@
 //   node release-assets.mjs check-keys
 //     Fails unless both environments' updater public keys (TAURI_UPDATER_PUBKEY_<ENV>, and
 //     TAURI_UPDATER_NEXT_PUBKEY_<ENV> when set) are well formed and none is shared.
+//   node release-assets.mjs unsigned <output file>
+//     Fails unless DESKTOP_UNSIGNED_PLATFORMS is empty or lists macos, windows or both (see
+//     unsignedPlatforms); appends `unsigned`, `macos_unsigned` and `windows_unsigned` to the job
+//     outputs file.
 //   node release-assets.mjs config <out file> <environment>
 //     Writes the configuration the release adds to a build of an environment: its updater public
 //     key (TAURI_UPDATER_PUBKEY_<ENV>, or TAURI_UPDATER_NEXT_PUBKEY_<ENV> during a rotation; both
@@ -23,7 +27,11 @@
 //     Writes release-metadata.json: the version, the built commit, the oldest web application the
 //     release works with (`cadenway.requires-webapp`) and, per environment, the ID of the updater
 //     key that signs its packages and of the key its shells embed (TAURI_UPDATER_PUBKEY_<ENV>,
-//     TAURI_UPDATER_NEXT_PUBKEY_<ENV>). The Deploy workflow reads it.
+//     TAURI_UPDATER_NEXT_PUBKEY_<ENV>), and the systems released without platform signing
+//     (DESKTOP_UNSIGNED_PLATFORMS, as the preflight read it). The Deploy workflow reads it.
+//   node release-assets.mjs notes <body file> <out file> <version>
+//     Writes the release notes with a section on the installers DESKTOP_UNSIGNED_PLATFORMS leaves
+//     unsigned and how to open them, appended once.
 //   node release-assets.mjs checksums <dir>
 //     Writes SHA256SUMS over every asset, in the format of `sha256sum --check`.
 //   node release-assets.mjs check <dir> <version>
@@ -36,7 +44,14 @@
 //     Fails unless a release's assets, as the GitHub API lists them with their digest, are
 //     exactly those files.
 import { createHash, createPublicKey, verify } from 'node:crypto';
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  copyFileSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -46,11 +61,12 @@ export const ENVIRONMENTS = ['staging', 'production'];
 /**
  * What each platform's build produces, by the folder of Tauri's bundle directory it lands in and
  * its suffix, and the release name it takes after `cadenway-desktop-<environment>-<version>-`.
- * `updater` marks the package each platform's updater downloads, with its manifest key.
+ * `updater` marks the package each platform's updater downloads, with its manifest key;
+ * `installer` what a user downloads to install the application.
  */
 export const PLATFORMS = {
   'macos-aarch64': [
-    { folder: 'dmg', suffix: '.dmg', name: 'macos-aarch64.dmg' },
+    { folder: 'dmg', suffix: '.dmg', name: 'macos-aarch64.dmg', installer: true },
     {
       folder: 'macos',
       suffix: '.app.tar.gz',
@@ -59,7 +75,7 @@ export const PLATFORMS = {
     },
   ],
   'macos-x86_64': [
-    { folder: 'dmg', suffix: '.dmg', name: 'macos-x86_64.dmg' },
+    { folder: 'dmg', suffix: '.dmg', name: 'macos-x86_64.dmg', installer: true },
     {
       folder: 'macos',
       suffix: '.app.tar.gz',
@@ -73,10 +89,17 @@ export const PLATFORMS = {
       suffix: '-setup.exe',
       name: 'windows-x86_64-setup.exe',
       updater: 'windows-x86_64',
+      installer: true,
     },
     // Signed for the updater too: administrators of managed fleets may check it, though the shell
     // installed from the MSI never updates itself.
-    { folder: 'msi', suffix: '.msi', name: 'windows-x86_64.msi', signed: true },
+    {
+      folder: 'msi',
+      suffix: '.msi',
+      name: 'windows-x86_64.msi',
+      signed: true,
+      installer: true,
+    },
   ],
   'linux-x86_64': [
     {
@@ -84,9 +107,10 @@ export const PLATFORMS = {
       suffix: '.AppImage',
       name: 'linux-x86_64.AppImage',
       updater: 'linux-x86_64',
+      installer: true,
     },
-    { folder: 'deb', suffix: '.deb', name: 'linux-x86_64.deb' },
-    { folder: 'rpm', suffix: '.rpm', name: 'linux-x86_64.rpm' },
+    { folder: 'deb', suffix: '.deb', name: 'linux-x86_64.deb', installer: true },
+    { folder: 'rpm', suffix: '.rpm', name: 'linux-x86_64.rpm', installer: true },
   ],
 };
 
@@ -94,6 +118,22 @@ const VERSION = /^\d+\.\d+\.\d+$/;
 
 /** The release's own description, for the Deploy workflow. */
 export const METADATA = 'release-metadata.json';
+
+/** The repository variable that lists the systems released without platform signing. */
+export const UNSIGNED_VARIABLE = 'DESKTOP_UNSIGNED_PLATFORMS';
+
+/**
+ * The systems whose platform signing a release may leave out (Apple Developer ID and notarization,
+ * Authenticode through Azure Artifact Signing), each with its builds and how the release notes
+ * name it. Linux has no platform signing to leave out.
+ */
+export const UNSIGNED_SYSTEMS = {
+  macos: { platforms: ['macos-aarch64', 'macos-x86_64'], title: 'macOS' },
+  windows: { platforms: ['windows-x86_64'], title: 'Windows' },
+};
+
+/** The heading of the release notes section on unsigned installers, added once. */
+export const UNSIGNED_NOTES_HEADING = '## Unsigned installers';
 
 /** Microsoft's RFC 3161 time-stamping service for Artifact Signing. */
 export const TIMESTAMP_URL = 'http://timestamp.acs.microsoft.com';
@@ -309,13 +349,16 @@ export function releaseAssets(version) {
  * checked out, the oldest web application it works with, and per environment the ID (the 8 bytes
  * of the minisign key ID, in hexadecimal, as they appear in a key and its signatures) of the
  * updater key that signs its packages and of the one key its shells embed (the next key during a
- * rotation, otherwise the same).
+ * rotation, otherwise the same), and the systems whose installers it ships without platform
+ * signing (`unsigned`, sorted, empty when every installer is signed).
  *
- * @param {{ version: string, commit: string, packageJson: Record<string, any>, keys: ReturnType<typeof updaterKeys> }} inputs
+ * @param {{ version: string, commit: string, packageJson: Record<string, any>, keys: ReturnType<typeof updaterKeys>, unsigned: string[] }} inputs
  * @returns {object}
  */
-export function releaseMetadata({ version, commit, packageJson, keys }) {
+export function releaseMetadata({ version, commit, packageJson, keys, unsigned }) {
   releaseVersion(version);
+  if (!Array.isArray(unsigned)) throw new Error('the unsigned systems are not a list');
+  const systems = unsignedPlatforms(unsigned.join(','));
   if (!/^[0-9a-f]{40}$/.test(commit ?? '')) throw new Error('the released commit is not a SHA');
   if (packageJson?.version !== version) {
     throw new Error(`package.json is not version ${version}`);
@@ -339,7 +382,113 @@ export function releaseMetadata({ version, commit, packageJson, keys }) {
       ];
     }),
   );
-  return { version, commit, requiresWebapp, updaterKeys: updater };
+  return { version, commit, requiresWebapp, updaterKeys: updater, unsigned: systems };
+}
+
+/**
+ * Reads DESKTOP_UNSIGNED_PLATFORMS: the systems a release ships without platform signing until
+ * their accounts exist. Empty or absent, every installer is signed. Otherwise `macos`, `windows`
+ * or both, separated by one comma, in any order, lower case, each once, with no space: any other
+ * value is refused rather than read loosely, so a typo never drops a signature unnoticed.
+ *
+ * @param {string | undefined} value
+ * @returns {string[]} The systems, sorted.
+ */
+export function unsignedPlatforms(value) {
+  const text = value ?? '';
+  if (text === '') return [];
+  const known = Object.keys(UNSIGNED_SYSTEMS);
+  const items = text.split(',');
+  let reason;
+  if (/\s/.test(text)) reason = 'it contains a space';
+  else if (items.includes('')) reason = 'it has an empty entry';
+  else if (items.some((item) => !known.includes(item))) {
+    reason = `it names ${items
+      .filter((item) => !known.includes(item))
+      .map((item) => JSON.stringify(item))
+      .join(', ')}`;
+  } else if (new Set(items).size !== items.length) reason = 'it names a system twice';
+  if (reason !== undefined) {
+    throw new Error(
+      `${UNSIGNED_VARIABLE} must be empty, or ${known.join(', ')} or both separated by a comma, without spaces: ${reason}`,
+    );
+  }
+  return [...items].sort();
+}
+
+/**
+ * The job outputs of the preflight: the systems as one sorted, comma-separated value, and whether
+ * each system is unsigned, `true` or `false`.
+ *
+ * @param {string[]} unsigned
+ * @returns {string} Lines `name=value`, for GITHUB_OUTPUT.
+ */
+export function unsignedOutputs(unsigned) {
+  const lines = [`unsigned=${unsigned.join(',')}`];
+  for (const system of Object.keys(UNSIGNED_SYSTEMS)) {
+    lines.push(`${system}_unsigned=${unsigned.includes(system)}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * The release notes section on the installers released without platform signing: which ones, and
+ * how to open them past the operating system's warning. Empty when every installer is signed.
+ *
+ * @param {string[]} unsigned
+ * @param {string} version
+ * @returns {string}
+ */
+export function unsignedNotes(unsigned, version) {
+  const systems = unsignedPlatforms(unsigned.join(','));
+  if (systems.length === 0) return '';
+  const installers = (system) =>
+    ENVIRONMENTS.flatMap((environment) =>
+      UNSIGNED_SYSTEMS[system].platforms.flatMap((platform) =>
+        PLATFORMS[platform]
+          .filter((file) => file.installer === true)
+          .map((file) => `- \`${assetName(environment, version, file.name)}\``),
+      ),
+    );
+  // One line per paragraph or item: GitHub keeps the line breaks of release notes.
+  const how = {
+    macos: [
+      'These packages carry an ad-hoc signature only, without an Apple Developer ID nor notarization: macOS says it cannot verify the application the first time it opens. Drag Cadenway into Applications, then:',
+      '',
+      '- macOS 15 Sequoia and later: open Cadenway once and close the warning, then go to System Settings > Privacy & Security, select **Open Anyway** next to the message about Cadenway and confirm.',
+      '- macOS 14 Sonoma and earlier: Control-click (or right-click) Cadenway in Applications, choose **Open**, then **Open** again.',
+    ],
+    windows: [
+      'These installers carry no Authenticode signature: Microsoft Defender SmartScreen may show "Windows protected your PC". Select **More info**, then **Run anyway**.',
+    ],
+  };
+  const titles = systems.map((system) => UNSIGNED_SYSTEMS[system].title).join(' and ');
+  const lines = [
+    UNSIGNED_NOTES_HEADING,
+    '',
+    `Until the signing accounts are ready, the ${titles} installers of this release are not signed for the operating system, which warns before the first launch. Every file is still listed in \`SHA256SUMS\`, signed with the Cadenway release key, and has a provenance attestation (\`gh attestation verify <file> --repo Cadenway/cadenway-desktop\`); the application installs an update only when it is signed with the Cadenway updater key.`,
+  ];
+  for (const system of systems) {
+    lines.push('', `### ${UNSIGNED_SYSTEMS[system].title}`, '', ...installers(system), '');
+    lines.push(...how[system]);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * The release notes with the section on unsigned installers appended, once: notes that already
+ * hold it (a re-run) are kept as they are.
+ *
+ * @param {string} body The notes release-please wrote.
+ * @param {string[]} unsigned
+ * @param {string} version
+ * @returns {string}
+ */
+export function releaseNotes(body, unsigned, version) {
+  const section = unsignedNotes(unsigned, version);
+  const notes = body ?? '';
+  if (section === '' || notes.split('\n').includes(UNSIGNED_NOTES_HEADING)) return notes;
+  return notes.trim() === '' ? section : `${notes.trimEnd()}\n\n${section}`;
 }
 
 /**
@@ -685,11 +834,39 @@ function main([command, ...args]) {
         commit,
         packageJson: readJson(packageFile),
         keys: updaterKeys(process.env),
+        unsigned: unsignedPlatforms(process.env[UNSIGNED_VARIABLE]),
       });
       writeFileSync(join(dir, METADATA), `${JSON.stringify(metadata, null, 2)}\n`);
+      const unsigned =
+        metadata.unsigned.length === 0 ? '' : `, unsigned ${metadata.unsigned.join(' and ')}`;
       console.log(
-        `${METADATA}: ${version} at ${commit}, needs cadenway-webapp ${metadata.requiresWebapp}`,
+        `${METADATA}: ${version} at ${commit}, needs cadenway-webapp ${metadata.requiresWebapp}${unsigned}`,
       );
+      break;
+    }
+    case 'unsigned': {
+      const [out] = args;
+      const unsigned = unsignedPlatforms(process.env[UNSIGNED_VARIABLE]);
+      appendFileSync(out, unsignedOutputs(unsigned));
+      if (unsigned.length === 0) {
+        console.log('Every installer is signed for its operating system.');
+      } else {
+        const titles = unsigned.map((system) => UNSIGNED_SYSTEMS[system].title).join(' and ');
+        console.log(
+          `::warning::${UNSIGNED_VARIABLE}: the ${titles} installers are released without platform signing.`,
+        );
+      }
+      break;
+    }
+    case 'notes': {
+      const [bodyFile, out, version] = args;
+      const notes = releaseNotes(
+        readFileSync(bodyFile, 'utf8'),
+        unsignedPlatforms(process.env[UNSIGNED_VARIABLE]),
+        releaseVersion(version),
+      );
+      writeFileSync(out, notes);
+      console.log('release notes with the unsigned installers');
       break;
     }
     case 'checksums': {
@@ -724,7 +901,7 @@ function main([command, ...args]) {
     }
     default:
       throw new Error(
-        'usage: release-assets.mjs check-keys|config|signing-metadata|collect|manifest|metadata|checksums|check|digests|verify-digests|check-digests ...',
+        'usage: release-assets.mjs check-keys|unsigned|config|signing-metadata|collect|manifest|metadata|notes|checksums|check|digests|verify-digests|check-digests ...',
       );
   }
 }

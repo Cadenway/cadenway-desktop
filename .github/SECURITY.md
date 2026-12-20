@@ -51,8 +51,10 @@ Only the version currently deployed in production receives security fixes.
 Every package of a release is listed in its `SHA256SUMS`, signed with the Cadenway release key
 (`SHA256SUMS.asc`), and has a build provenance attestation
 (`gh attestation verify <file> --repo Cadenway/cadenway-desktop`). The macOS packages are signed
-with a Developer ID and notarized, the Windows ones signed through Azure Artifact Signing. The
-installed application only installs an update signed with the updater key it was built with, and
+with a Developer ID and notarized, the Windows ones signed through Azure Artifact Signing; until
+those accounts exist, a release may ship them without that signature (macOS signed ad hoc), which
+its notes and its `release-metadata.json` (`unsigned`) then state. The checksums, their signature,
+the attestations and the updater signatures are the same either way. The installed application only installs an update signed with the updater key it was built with, and
 only one whose signature names the version announced. How releases are signed, and how the keys
 are rotated: [release](../docs/release.md).
 

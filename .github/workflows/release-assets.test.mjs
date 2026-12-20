@@ -28,8 +28,13 @@ import {
   releaseConfig,
   releaseMetadata,
   signingMetadata,
+  releaseNotes,
   TIMESTAMP_URL,
   trustedFields,
+  UNSIGNED_NOTES_HEADING,
+  unsignedNotes,
+  unsignedOutputs,
+  unsignedPlatforms,
   updaterKeys,
   verifyDigests,
   verifySignature,
@@ -281,6 +286,7 @@ function completeRelease() {
     commit: COMMIT,
     packageJson: PACKAGE,
     keys: updaterKeys(variables()),
+    unsigned: ['macos', 'windows'],
   });
   writeFileSync(join(dir, METADATA), JSON.stringify(metadata));
   writeFileSync(join(dir, 'SHA256SUMS'), checksums(dir));
@@ -492,6 +498,7 @@ test('the release metadata binds the version, commit, web application floor and 
       commit: COMMIT,
       packageJson: PACKAGE,
       keys: updaterKeys(variables()),
+      unsigned: [],
     }),
     {
       version: VERSION,
@@ -501,6 +508,7 @@ test('the release metadata binds the version, commit, web application floor and 
         staging: { signing: hex(KEYS.staging), embedded: [hex(KEYS.staging)] },
         production: { signing: hex(KEYS.production), embedded: [hex(KEYS.production)] },
       },
+      unsigned: [],
     },
   );
   // During a rotation the packages are signed with the current key, the shells embed the next.
@@ -509,6 +517,7 @@ test('the release metadata binds the version, commit, web application floor and 
     commit: COMMIT,
     packageJson: PACKAGE,
     keys: updaterKeys(variables({ TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION: NEXT.text })),
+    unsigned: [],
   });
   assert.deepEqual(rotating.updaterKeys.production, {
     signing: hex(KEYS.production),
@@ -517,7 +526,14 @@ test('the release metadata binds the version, commit, web application floor and 
   assert.deepEqual(rotating.updaterKeys.staging.embedded, [hex(KEYS.staging)]);
   const keys = updaterKeys(variables());
   const make = (overrides) =>
-    releaseMetadata({ version: VERSION, commit: COMMIT, packageJson: PACKAGE, keys, ...overrides });
+    releaseMetadata({
+      version: VERSION,
+      commit: COMMIT,
+      packageJson: PACKAGE,
+      keys,
+      unsigned: [],
+      ...overrides,
+    });
   assert.throws(() => make({ commit: 'main' }), /not a SHA/);
   assert.throws(
     () => make({ packageJson: { ...PACKAGE, version: '1.3.0' } }),
@@ -550,4 +566,175 @@ test('the metadata command writes release-metadata.json and prints no key', () =
   const written = JSON.parse(readFileSync(join(dir, METADATA), 'utf8'));
   assert.equal(written.commit, COMMIT);
   assert.equal(written.updaterKeys.staging.signing, KEYS.staging.id.toString('hex'));
+  // Without DESKTOP_UNSIGNED_PLATFORMS every installer is signed.
+  assert.deepEqual(written.unsigned, []);
+});
+
+test('DESKTOP_UNSIGNED_PLATFORMS lists macos, windows or both, strictly', () => {
+  assert.deepEqual(unsignedPlatforms(undefined), []);
+  assert.deepEqual(unsignedPlatforms(''), []);
+  assert.deepEqual(unsignedPlatforms('macos'), ['macos']);
+  assert.deepEqual(unsignedPlatforms('windows'), ['windows']);
+  assert.deepEqual(unsignedPlatforms('macos,windows'), ['macos', 'windows']);
+  assert.deepEqual(unsignedPlatforms('windows,macos'), ['macos', 'windows']);
+  for (const [value, reason] of [
+    [' ', /contains a space/],
+    ['macos, windows', /contains a space/],
+    ['macos ', /contains a space/],
+    ['macos\twindows', /contains a space/],
+    ['macos\n', /contains a space/],
+    [',', /empty entry/],
+    ['macos,', /empty entry/],
+    [',windows', /empty entry/],
+    ['macos,,windows', /empty entry/],
+    ['linux', /names "linux"/],
+    ['MacOS', /names "MacOS"/],
+    ['mac', /names "mac"/],
+    ['macos;windows', /names "macos;windows"/],
+    ['all', /names "all"/],
+    ['macos,macos', /names a system twice/],
+    ['windows,macos,windows', /names a system twice/],
+  ]) {
+    assert.throws(
+      () => unsignedPlatforms(value),
+      (error) =>
+        error.message.startsWith(
+          'DESKTOP_UNSIGNED_PLATFORMS must be empty, or macos, windows or both separated by a comma, without spaces: ',
+        ) && reason.test(error.message),
+      JSON.stringify(value),
+    );
+  }
+});
+
+test('the preflight outputs say which systems are unsigned', () => {
+  assert.equal(unsignedOutputs([]), 'unsigned=\nmacos_unsigned=false\nwindows_unsigned=false\n');
+  assert.equal(
+    unsignedOutputs(['macos']),
+    'unsigned=macos\nmacos_unsigned=true\nwindows_unsigned=false\n',
+  );
+  assert.equal(
+    unsignedOutputs(['macos', 'windows']),
+    'unsigned=macos,windows\nmacos_unsigned=true\nwindows_unsigned=true\n',
+  );
+});
+
+test('the release metadata records the unsigned systems, sorted', () => {
+  const make = (unsigned) =>
+    releaseMetadata({
+      version: VERSION,
+      commit: COMMIT,
+      packageJson: PACKAGE,
+      keys: updaterKeys(variables()),
+      unsigned,
+    });
+  assert.deepEqual(make([]).unsigned, []);
+  assert.deepEqual(make(['windows']).unsigned, ['windows']);
+  assert.deepEqual(make(['windows', 'macos']).unsigned, ['macos', 'windows']);
+  assert.deepEqual(Object.keys(make(['macos'])), [
+    'version',
+    'commit',
+    'requiresWebapp',
+    'updaterKeys',
+    'unsigned',
+  ]);
+  assert.throws(() => make(undefined), /not a list/);
+  assert.throws(() => make(['linux']), /names "linux"/);
+  assert.throws(() => make(['macos', 'macos']), /twice/);
+});
+
+test('the release notes list the unsigned installers and how to open them, once', () => {
+  assert.equal(unsignedNotes([], VERSION), '');
+  assert.equal(releaseNotes('## 1.4.0\n\n- a change\n', [], VERSION), '## 1.4.0\n\n- a change\n');
+
+  const macos = unsignedNotes(['macos'], VERSION);
+  assert.ok(macos.startsWith(`${UNSIGNED_NOTES_HEADING}\n\n`));
+  assert.match(macos, /the macOS installers of this release are not signed/);
+  for (const environment of ENVIRONMENTS) {
+    for (const name of ['macos-aarch64.dmg', 'macos-x86_64.dmg']) {
+      assert.ok(macos.includes(`- \`${assetName(environment, VERSION, name)}\``), name);
+    }
+  }
+  assert.ok(!macos.includes('.app.tar.gz'), 'updater packages are not installers');
+  assert.match(macos, /Privacy & Security, select \*\*Open Anyway\*\*/);
+  assert.match(
+    macos,
+    /Control-click \(or right-click\) Cadenway in Applications, choose \*\*Open\*\*/,
+  );
+  assert.ok(!macos.includes('Windows'));
+
+  const windows = unsignedNotes(['windows'], VERSION);
+  assert.match(windows, /the Windows installers/);
+  for (const environment of ENVIRONMENTS) {
+    for (const name of ['windows-x86_64-setup.exe', 'windows-x86_64.msi']) {
+      assert.ok(windows.includes(`- \`${assetName(environment, VERSION, name)}\``), name);
+    }
+  }
+  assert.match(windows, /Select \*\*More info\*\*, then \*\*Run anyway\*\*/);
+  assert.ok(!windows.includes('macOS'));
+
+  const both = unsignedNotes(['windows', 'macos'], VERSION);
+  assert.match(both, /the macOS and Windows installers/);
+  assert.ok(both.indexOf('### macOS') < both.indexOf('### Windows'));
+  assert.ok(!both.includes('linux'));
+
+  const body =
+    '## [1.4.0](https://github.com/Cadenway/cadenway-desktop/compare/v1.3.0...v1.4.0)\n\n- a change\n';
+  const notes = releaseNotes(body, ['macos'], VERSION);
+  assert.equal(notes, `${body.trimEnd()}\n\n${macos}`);
+  // A re-run of the publication finds the section and adds nothing.
+  assert.equal(releaseNotes(notes, ['macos'], VERSION), notes);
+  assert.equal(releaseNotes('', ['windows'], VERSION), windows);
+  assert.throws(() => unsignedNotes(['linux'], VERSION), /names "linux"/);
+});
+
+test('the unsigned and notes commands read DESKTOP_UNSIGNED_PLATFORMS', () => {
+  const script = fileURLToPath(new URL('./release-assets.mjs', import.meta.url));
+  const run = (args, value) =>
+    spawnSync(process.execPath, [script, ...args], {
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH,
+        ...(value === undefined ? {} : { DESKTOP_UNSIGNED_PLATFORMS: value }),
+      },
+    });
+  const dir = directory();
+  const outputs = join(dir, 'outputs');
+  writeFileSync(outputs, 'due=true\n');
+  const signed = run(['unsigned', outputs]);
+  assert.equal(signed.status, 0, signed.stderr);
+  assert.match(signed.stdout, /Every installer is signed/);
+  const unsigned = run(['unsigned', outputs], 'windows,macos');
+  assert.equal(unsigned.status, 0, unsigned.stderr);
+  assert.match(unsigned.stdout, /^::warning::DESKTOP_UNSIGNED_PLATFORMS: the macOS and Windows/);
+  assert.equal(
+    readFileSync(outputs, 'utf8'),
+    'due=true\nunsigned=\nmacos_unsigned=false\nwindows_unsigned=false\n' +
+      'unsigned=macos,windows\nmacos_unsigned=true\nwindows_unsigned=true\n',
+  );
+  const wrong = run(['unsigned', join(dir, 'wrong')], 'macos, windows');
+  assert.equal(wrong.status, 1);
+  assert.match(wrong.stderr, /^::error::DESKTOP_UNSIGNED_PLATFORMS must be empty/);
+  assert.throws(() => readFileSync(join(dir, 'wrong')), /ENOENT/);
+
+  const body = join(dir, 'body.md');
+  const out = join(dir, 'notes.md');
+  writeFileSync(body, '- a change\n');
+  const notes = run(['notes', body, out, VERSION], 'windows');
+  assert.equal(notes.status, 0, notes.stderr);
+  assert.equal(readFileSync(out, 'utf8'), `- a change\n\n${unsignedNotes(['windows'], VERSION)}`);
+  assert.equal(run(['notes', body, out, 'v1.4.0'], 'windows').status, 1);
+
+  const packageFile = join(dir, 'package.json');
+  writeFileSync(packageFile, JSON.stringify(PACKAGE));
+  const metadata = spawnSync(
+    process.execPath,
+    [script, 'metadata', dir, VERSION, COMMIT, packageFile],
+    {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, ...variables(), DESKTOP_UNSIGNED_PLATFORMS: 'macos' },
+    },
+  );
+  assert.equal(metadata.status, 0, metadata.stderr);
+  assert.match(metadata.stdout, /, unsigned macos$/m);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, METADATA), 'utf8')).unsigned, ['macos']);
 });

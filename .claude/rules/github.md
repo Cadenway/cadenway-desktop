@@ -17,6 +17,11 @@ paths:
   environment, and the Windows signing (the Azure federated credential, which only its jobs may
   use with `id-token: write`) in `release-windows-signing`; it reaches a step only through `env:`.
   A workflow never prints or uploads it.
+- Platform signing is the default. Only the repository variable `DESKTOP_UNSIGNED_PLATFORMS`
+  (`macos`, `windows`, read strictly by the preflight) releases those installers without it, until
+  the accounts exist: macOS then signs ad hoc without any Apple material, and Windows builds in
+  `release` without `id-token: write`. It never relaxes the updater keys, the GPG signature, the
+  attestations, the completeness checks or Deploy (docs/release.md).
 - A workflow that writes to another repository (offering a version through `cadenway-ops`) uses the
   organization GitHub App token inside a protected environment, never a personal token: Deploy
   (`deploy.yml`, run by hand only) reads `CADENWAY_DEPLOY_KEY` in `staging` and `production`, and

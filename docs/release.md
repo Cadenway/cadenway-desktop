@@ -12,13 +12,16 @@ workflow writes it into cadenway-ops, by hand.
 
 1. **Release prerequisites** (`preflight`, environment `release`; `preflight-windows`, environment
    `release-windows-signing`). When a merged release pull request is waiting for its release
-   (label `autorelease: pending`), they check that every secret and variable below is present and
-   well formed (the updater public keys with `release-assets.mjs check-keys`), and print only the
-   names of those that are not. On any other push they check nothing.
+   (label `autorelease: pending`), `preflight` reads `DESKTOP_UNSIGNED_PLATFORMS` once for the run
+   (see [Releasing without platform signing](#releasing-without-platform-signing)); then they check
+   that every secret and variable below is present and well formed (the updater public keys with
+   `release-assets.mjs check-keys`), and print only the names of those that are not. The Apple
+   values are not checked while macOS is released without signing, and `preflight-windows` is
+   skipped while Windows is. On any other push they check nothing.
 2. **Release pull request** (`release-please`). release-please keeps the release pull request open
    with the next version written into `package.json`, `src-tauri/Cargo.toml` and
    `src-tauri/Cargo.lock`. It creates a GitHub release only when step 1 found a release due and both
-   checks passed; otherwise it runs with `skip-github-release` and only maintains the pull request,
+   checks passed (`preflight` alone while Windows is released without signing); otherwise it runs with `skip-github-release` and only maintains the pull request,
    so a release pull request merged meanwhile is released by the run its own merge starts. A
    failed check stops the run before any tag, release or build exists. The release is a **draft**
    with its tag (`release-please-config.json`: `draft`, `force-tag-creation`).
@@ -44,9 +47,14 @@ workflow writes it into cadenway-ops, by hand.
    names, `cadenway-desktop-<environment>-<version>-<platform>.<extension>`.
 
    Only `build-windows` runs in `release-windows-signing` and holds `id-token: write`, so only it
-   can obtain the Azure token that signs; the other builds have `contents: read` only.
+   can obtain the Azure token that signs; the other builds have `contents: read` only. While
+   Windows is released without signing, `build-windows-unsigned` replaces it: the same packages,
+   built in `release` with `contents: read` only, no Azure sign-in, no sign command and no
+   Authenticode check. While macOS is, the macOS builds sign ad hoc instead (see
+   [Releasing without platform signing](#releasing-without-platform-signing)).
 
-4. **Manifests, checksums, signature and provenance** (`assemble`), once every build succeeded. It
+4. **Manifests, checksums, signature and provenance** (`assemble`), once every build succeeded
+   (`build`, and `build-windows` or `build-windows-unsigned` as the preflight decided). It
    verifies every updater signature (the minisign Ed25519 signature of the file and of its trusted
    comment) against the environment's current public key, `TAURI_UPDATER_PUBKEY_<ENV>`, and that
    it names the version; writes `update-staging.json` and `update-production.json`, the updater
@@ -61,8 +69,9 @@ workflow writes it into cadenway-ops, by hand.
    keeps an asset already attached with the same bytes, and fails on one that differs.
 6. **Publish the release** (`publish`), once every job above succeeded: it compares GitHub's digest
    of each asset of the draft (or the asset downloaded again when GitHub gives none) with the
-   recorded digests, then, immediately before publication, checks that the tag still names the
-   released commit, and publishes. With immutable releases on (see below), publication locks the
+   recorded digests; while some installers are unsigned, appends to the draft's notes the section
+   that lists them and says how to open them (once: a re-run finds it there); then, immediately
+   before publication, checks that the tag still names the released commit, and publishes. With immutable releases on (see below), publication locks the
    tag and the assets; the job then fails if the published release is not immutable, which Deploy
    would refuse. A failed job before publication leaves the draft unpublished: re-run the failed
    jobs (the upload and the publication reuse the assembled bytes), or delete the draft and its tag
@@ -78,7 +87,8 @@ workflow writes it into cadenway-ops, by hand.
   "updaterKeys": {
     "staging": { "signing": "<key ID>", "embedded": ["<key ID>"] },
     "production": { "signing": "<key ID>", "embedded": ["<key ID>"] }
-  }
+  },
+  "unsigned": []
 }
 ```
 
@@ -87,7 +97,9 @@ must be the released one. A key ID is the 8-byte minisign key ID, in hexadecimal
 the public key and in each signature: `signing` is the key that signed the environment's packages
 (`TAURI_UPDATER_PUBKEY_<ENV>`), `embedded` the one key its shells embed and so trust for their next
 update (`TAURI_UPDATER_NEXT_PUBKEY_<ENV>` during a rotation, otherwise the same key; Tauri's
-updater takes a single public key, so the list has one entry).
+updater takes a single public key, so the list has one entry). `unsigned` lists the systems whose
+installers the release ships without platform signing, sorted (`["macos"]`, `["windows"]` or
+`["macos", "windows"]`); it is empty when every installer is signed.
 
 Every job that runs the repository's scripts checks out the released commit; the jobs that may
 write (`upload`, `publish`) hold no other secret than their `GITHUB_TOKEN`.
@@ -115,36 +127,38 @@ a new one. No release of this repository exists yet, and the setting is off toda
 
 These settings cannot be set from the repository's files.
 
-| Name                                            | Kind     | Where                                                                | Holds                                                                                                         | Created by                                                   |
-| ----------------------------------------------- | -------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
-| `CADENWAY_DEPLOY_APP_CLIENT_ID`                 | variable | organization (read by `release`, `staging` and `production`)         | Client ID of the Cadenway deploy GitHub App, which opens the release pull request and writes cadenway-ops     | Organization owner (already used by the other repositories)  |
-| `CADENWAY_DEPLOY_APP_PRIVATE_KEY`               | secret   | `release`                                                            | Private key of that app, for the release pull request                                                         | Organization owner                                           |
-| `CADENWAY_DEPLOY_KEY`                           | secret   | `staging` and `production`, never the repository or the organization | Private key of the same app, for the Deploy workflow (the name the services' Deploy reads)                    | Organization owner                                           |
-| `APPLE_CERTIFICATE`                             | secret   | `release`                                                            | The Developer ID Application certificate and its private key, as a base64 `.p12`                              | Apple Developer Program account holder                       |
-| `APPLE_CERTIFICATE_PASSWORD`                    | secret   | `release`                                                            | Password of that `.p12`                                                                                       | The same                                                     |
-| `APPLE_SIGNING_IDENTITY`                        | variable | `release`                                                            | `Developer ID Application: <name> (<team ID>)`                                                                | The same                                                     |
-| `APPLE_API_ISSUER`                              | variable | `release`                                                            | Issuer ID of the App Store Connect API key used to notarize                                                   | The same (App Store Connect, Users and Access, Integrations) |
-| `APPLE_API_KEY`                                 | variable | `release`                                                            | Key ID of that API key (10 characters)                                                                        | The same                                                     |
-| `APPLE_API_PRIVATE_KEY`                         | secret   | `release`                                                            | Content of that key's `AuthKey_<key ID>.p8`; the build writes it to a temporary file for `APPLE_API_KEY_PATH` | The same                                                     |
-| `GPG_RELEASE_KEY_FINGERPRINT`                   | variable | `release`                                                            | Fingerprint of the Cadenway release signing key, 40 uppercase hexadecimal digits                              | Release manager                                              |
-| `GPG_PRIVATE_KEY`                               | secret   | `release`                                                            | That key's secret key, ASCII-armored (a signing subkey only is enough)                                        | Release manager                                              |
-| `GPG_PASSPHRASE`                                | secret   | `release`                                                            | Its passphrase                                                                                                | Release manager                                              |
-| `AZURE_CLIENT_ID`                               | variable | `release-windows-signing`                                            | Application (client) ID of the Entra app registration that signs                                              | Azure subscription owner                                     |
-| `AZURE_TENANT_ID`                               | variable | `release-windows-signing`                                            | Directory (tenant) ID                                                                                         | The same                                                     |
-| `AZURE_ARTIFACT_SIGNING_ENDPOINT`               | variable | `release-windows-signing`                                            | Endpoint of the account's region, `https://<region>.codesigning.azure.net`                                    | The same                                                     |
-| `AZURE_ARTIFACT_SIGNING_ACCOUNT`                | variable | `release-windows-signing`                                            | Artifact Signing account name                                                                                 | The same                                                     |
-| `AZURE_ARTIFACT_SIGNING_PROFILE`                | variable | `release-windows-signing`                                            | Certificate profile name (public trust)                                                                       | The same                                                     |
-| `TAURI_SIGNING_PRIVATE_KEY_STAGING`             | secret   | `release` and `release-windows-signing`                              | The staging updater private key (the content of the file `tauri signer generate` writes)                      | Release manager                                              |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD_STAGING`    | secret   | `release` and `release-windows-signing`                              | Its password                                                                                                  | Release manager                                              |
-| `TAURI_SIGNING_PRIVATE_KEY_PRODUCTION`          | secret   | `release` and `release-windows-signing`                              | The production updater private key, another key pair than staging's                                           | Release manager                                              |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD_PRODUCTION` | secret   | `release` and `release-windows-signing`                              | Its password                                                                                                  | Release manager                                              |
-| `TAURI_UPDATER_PUBKEY_STAGING`                  | variable | repository                                                           | Public key of the staging signing key, as `tauri signer generate` prints it (base64)                          | Release manager                                              |
-| `TAURI_UPDATER_PUBKEY_PRODUCTION`               | variable | repository                                                           | Public key of the production signing key                                                                      | Release manager                                              |
-| `TAURI_UPDATER_NEXT_PUBKEY_STAGING`             | variable | repository, optional (during a rotation only)                        | Public key of the next staging key, which the staging shells then embed                                       | Release manager                                              |
-| `TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION`          | variable | repository, optional (during a rotation only)                        | Public key of the next production key, which the production shells then embed                                 | Release manager                                              |
+| Name                                            | Kind     | Where                                                                | Holds                                                                                                                        | Created by                                                   |
+| ----------------------------------------------- | -------- | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `CADENWAY_DEPLOY_APP_CLIENT_ID`                 | variable | organization (read by `release`, `staging` and `production`)         | Client ID of the Cadenway deploy GitHub App, which opens the release pull request and writes cadenway-ops                    | Organization owner (already used by the other repositories)  |
+| `CADENWAY_DEPLOY_APP_PRIVATE_KEY`               | secret   | `release`                                                            | Private key of that app, for the release pull request                                                                        | Organization owner                                           |
+| `CADENWAY_DEPLOY_KEY`                           | secret   | `staging` and `production`, never the repository or the organization | Private key of the same app, for the Deploy workflow (the name the services' Deploy reads)                                   | Organization owner                                           |
+| `APPLE_CERTIFICATE`                             | secret   | `release`                                                            | The Developer ID Application certificate and its private key, as a base64 `.p12`                                             | Apple Developer Program account holder                       |
+| `APPLE_CERTIFICATE_PASSWORD`                    | secret   | `release`                                                            | Password of that `.p12`                                                                                                      | The same                                                     |
+| `APPLE_SIGNING_IDENTITY`                        | variable | `release`                                                            | `Developer ID Application: <name> (<team ID>)`                                                                               | The same                                                     |
+| `APPLE_API_ISSUER`                              | variable | `release`                                                            | Issuer ID of the App Store Connect API key used to notarize                                                                  | The same (App Store Connect, Users and Access, Integrations) |
+| `APPLE_API_KEY`                                 | variable | `release`                                                            | Key ID of that API key (10 characters)                                                                                       | The same                                                     |
+| `APPLE_API_PRIVATE_KEY`                         | secret   | `release`                                                            | Content of that key's `AuthKey_<key ID>.p8`; the build writes it to a temporary file for `APPLE_API_KEY_PATH`                | The same                                                     |
+| `GPG_RELEASE_KEY_FINGERPRINT`                   | variable | `release`                                                            | Fingerprint of the Cadenway release signing key, 40 uppercase hexadecimal digits                                             | Release manager                                              |
+| `GPG_PRIVATE_KEY`                               | secret   | `release`                                                            | That key's secret key, ASCII-armored (a signing subkey only is enough)                                                       | Release manager                                              |
+| `GPG_PASSPHRASE`                                | secret   | `release`                                                            | Its passphrase                                                                                                               | Release manager                                              |
+| `AZURE_CLIENT_ID`                               | variable | `release-windows-signing`                                            | Application (client) ID of the Entra app registration that signs                                                             | Azure subscription owner                                     |
+| `AZURE_TENANT_ID`                               | variable | `release-windows-signing`                                            | Directory (tenant) ID                                                                                                        | The same                                                     |
+| `AZURE_ARTIFACT_SIGNING_ENDPOINT`               | variable | `release-windows-signing`                                            | Endpoint of the account's region, `https://<region>.codesigning.azure.net`                                                   | The same                                                     |
+| `AZURE_ARTIFACT_SIGNING_ACCOUNT`                | variable | `release-windows-signing`                                            | Artifact Signing account name                                                                                                | The same                                                     |
+| `AZURE_ARTIFACT_SIGNING_PROFILE`                | variable | `release-windows-signing`                                            | Certificate profile name (public trust)                                                                                      | The same                                                     |
+| `TAURI_SIGNING_PRIVATE_KEY_STAGING`             | secret   | `release` and `release-windows-signing`                              | The staging updater private key (the content of the file `tauri signer generate` writes)                                     | Release manager                                              |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD_STAGING`    | secret   | `release` and `release-windows-signing`                              | Its password                                                                                                                 | Release manager                                              |
+| `TAURI_SIGNING_PRIVATE_KEY_PRODUCTION`          | secret   | `release` and `release-windows-signing`                              | The production updater private key, another key pair than staging's                                                          | Release manager                                              |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD_PRODUCTION` | secret   | `release` and `release-windows-signing`                              | Its password                                                                                                                 | Release manager                                              |
+| `TAURI_UPDATER_PUBKEY_STAGING`                  | variable | repository                                                           | Public key of the staging signing key, as `tauri signer generate` prints it (base64)                                         | Release manager                                              |
+| `TAURI_UPDATER_PUBKEY_PRODUCTION`               | variable | repository                                                           | Public key of the production signing key                                                                                     | Release manager                                              |
+| `TAURI_UPDATER_NEXT_PUBKEY_STAGING`             | variable | repository, optional (during a rotation only)                        | Public key of the next staging key, which the staging shells then embed                                                      | Release manager                                              |
+| `TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION`          | variable | repository, optional (during a rotation only)                        | Public key of the next production key, which the production shells then embed                                                | Release manager                                              |
+| `DESKTOP_UNSIGNED_PLATFORMS`                    | variable | repository, optional (until the Apple and Azure accounts exist)      | Systems released without platform signing: `macos`, `windows` or `macos,windows`; empty or absent, every installer is signed | Release manager                                              |
 
 The updater private keys and passwords are set in both environments, with the same values: the
-Windows builds run in `release-windows-signing`, the others in `release`. The public keys are
+signed Windows builds run in `release-windows-signing`, the others (unsigned Windows builds
+included) in `release`. The public keys are
 repository variables, read by both; they are public. Staging and production each have their own
 key pair, and the release refuses keys they share, so a production shell never installs a
 package signed for staging.
@@ -175,6 +189,66 @@ through `env:`, and a build receives only its own environment's updater key.
   its token in `release`, which the credential does not trust.
 - **Linux**: no platform signing; the AppImage carries the updater signature, and every package is
   in `SHA256SUMS`, signed with the release key.
+
+## Releasing without platform signing
+
+Until the Apple Developer Program and Azure Artifact Signing accounts exist, a release can ship
+the macOS or Windows installers without their platform signature. Set the repository variable
+**`DESKTOP_UNSIGNED_PLATFORMS`** (Settings > Secrets and variables > Actions > Variables):
+
+| Value                                | macOS                      | Windows                   |
+| ------------------------------------ | -------------------------- | ------------------------- |
+| absent or empty                      | Developer ID and notarized | Authenticode (Azure)      |
+| `macos`                              | Ad-hoc signature only      | Authenticode (Azure)      |
+| `windows`                            | Developer ID and notarized | No Authenticode signature |
+| `macos,windows` (or `windows,macos`) | Ad-hoc signature only      | No Authenticode signature |
+
+The value is read strictly (`release-assets.mjs unsigned`): lower-case names separated by one
+comma, each once, no space anywhere (not even around the comma or at the end), no empty entry.
+Anything else, `MacOS`, `macos, windows`, `linux` or `all` for example, fails the preflight with
+`::error::DESKTOP_UNSIGNED_PLATFORMS must be empty, or macos, windows or both separated by a
+comma, without spaces: <reason>` before any tag exists, rather than being read loosely. It is read
+once per run, by `preflight`; every later job uses its outputs, so changing the variable during a
+run changes nothing in that run.
+
+What changes:
+
+- **`macos`**: the Apple secrets and variables are not required nor checked. The macOS builds get
+  none of them, only `APPLE_SIGNING_IDENTITY=-`, with which Tauri signs ad hoc (`codesign --force
+-s -`, hardened runtime): an Apple silicon Mac does not launch an unsigned application at all.
+  Without `APPLE_CERTIFICATE` nothing is imported, and without `APPLE_API_*` Tauri skips
+  notarization. The build checks the signature (`codesign --verify --deep --strict`) and that it
+  is ad hoc; `stapler` and `spctl` are not run, since Gatekeeper rejects such an application by
+  design until the user allows it.
+- **`windows`**: `preflight-windows` and `build-windows` are skipped, so nothing runs in
+  `release-windows-signing` and no job holds `id-token: write` for Azure; `build-windows-unsigned`
+  builds the same NSIS and MSI packages in `release` (which holds the updater keys), without a sign
+  command nor Authenticode checks. The Azure variables are not required.
+- Always required and unchanged: `CADENWAY_DEPLOY_APP_*`, the updater key pairs of both
+  environments and their checks, the GPG release key, the updater signatures and their
+  verification, `SHA256SUMS` and `SHA256SUMS.asc`, the provenance attestation of every asset, the
+  33 assets and their digests, the immutable publication, and Deploy.
+- `release-metadata.json` records the list in `unsigned`, and the release notes get an **Unsigned
+  installers** section, added to the draft before publication: the installers concerned (both
+  environments), then how to open them.
+
+What users see the first time they open an unsigned installer or application:
+
+- **macOS**: a warning that Apple cannot verify the application. On macOS 15 Sequoia and later:
+  open it once, close the warning, then System Settings > Privacy & Security > **Open Anyway** and
+  confirm. On macOS 14 and earlier: Control-click (or right-click) the application > **Open** >
+  **Open**. Once allowed, it opens normally, and updates install as usual (the updater checks the
+  updater signature, not the platform one). A permission macOS ties to the signature may be asked
+  again after an update, since an ad-hoc signature changes with each build.
+- **Windows**: Microsoft Defender SmartScreen shows "Windows protected your PC" for the installer:
+  **More info** > **Run anyway**. The installer shows an unknown publisher. Updates downloaded by
+  the application install as usual.
+
+**When the accounts exist**, add their secrets and variables (above), then remove the system from
+the variable, or delete the variable: the next release is signed and notarized as before, and
+checked as before (`stapler`, `spctl`, Authenticode). Releases published unsigned stay unsigned
+(they are immutable); users who installed one receive the signed version through the updater, as
+any update. The website's download page should then stop mentioning the warnings.
 
 ## Cutting a release
 
@@ -218,8 +292,11 @@ hours. Nothing reaches a server from this repository.
      `update-<environment>.json` must be there. The downloaded `SHA256SUMS`, metadata and manifest
      must have their GitHub digest;
    - a `release-metadata.json` of another version, built from another commit than the one the tag
-     names, or whose `requiresWebapp` differs from `cadenway.requires-webapp` of `package.json` at
-     that commit (only a cross-check: the floor used is the metadata's, bound to the build);
+     names, whose `requiresWebapp` differs from `cadenway.requires-webapp` of `package.json` at
+     that commit (only a cross-check: the floor used is the metadata's, bound to the build), or
+     whose `unsigned` is not a sorted list of `macos` and `windows`, each once. Any such list is
+     accepted: nothing in Deploy depends on Developer ID, notarization or Authenticode, and the
+     updater signatures it checks are the same either way;
    - a manifest that the cadenway-ops agent would refuse (one JSON object, a SemVer `version`, an
      RFC 3339 `pub_date` that exists, string `notes`, per platform an `https://` address on a
      domain name and a signature), that offers another version, whose installers are not assets

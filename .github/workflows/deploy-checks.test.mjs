@@ -88,6 +88,7 @@ function metadataOf(overrides = {}) {
       staging: { signing: KEY.staging, embedded: [KEY.staging] },
       production: { signing: KEY.production, embedded: [KEY.production] },
     },
+    unsigned: [],
     ...overrides,
   };
 }
@@ -443,6 +444,41 @@ test('the metadata binds the release to the tag commit, its floor and its signin
   }
   assert.throws(() => checkMetadata('[', VERSION, COMMIT), /not JSON/);
   assert.throws(() => checkMetadata('{}', VERSION, 'main'), /names no commit/);
+});
+
+test('a release with unsigned installers deploys like a signed one, its list well formed', () => {
+  for (const unsigned of [['macos'], ['windows'], ['macos', 'windows']]) {
+    const described = checkMetadata(JSON.stringify(metadataOf({ unsigned })), VERSION, COMMIT);
+    assert.deepEqual(described.unsigned, unsigned);
+    const result = checkAssets(assetInputs(release({ metadata: { unsigned } })));
+    assert.equal(result.commit, COMMIT);
+    assert.equal(result.floor, '0.4.0');
+  }
+  for (const unsigned of [
+    undefined,
+    null,
+    'macos',
+    ['windows', 'macos'],
+    ['macos', 'macos'],
+    ['linux'],
+    ['MacOS'],
+    [''],
+    [1],
+  ]) {
+    assert.throws(
+      () => checkMetadata(JSON.stringify(metadataOf({ unsigned })), VERSION, COMMIT),
+      /the unsigned of release-metadata\.json is not a sorted list of macos and windows, each once/,
+      JSON.stringify(unsigned),
+    );
+  }
+  // Everything else is refused as before.
+  assert.throws(
+    () =>
+      checkAssets(
+        assetInputs(release({ metadata: { unsigned: ['macos'], commit: 'b'.repeat(40) } })),
+      ),
+    /built from b{40}/,
+  );
 });
 
 test('reads the key ID of an updater signature', () => {
