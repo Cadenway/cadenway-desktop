@@ -35,8 +35,34 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # DESKTOP_UNSIGNED_PLATFORMS as a job without environment sees it: the repository variable, or
+  # an organization variable of that name when the repository has none (the `vars` context merges
+  # them, and no workflow token can read the repository level alone). Never create one at the
+  # organization level (docs/release.md). The preflight refuses a different value in `release`.
+  settings:
+    name: Release settings
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      unsigned_platforms: ${{ steps.read.outputs.unsigned_platforms }}
+    steps:
+      - name: Read DESKTOP_UNSIGNED_PLATFORMS without environment
+        id: read
+        env:
+          DESKTOP_UNSIGNED_PLATFORMS: ${{ vars.DESKTOP_UNSIGNED_PLATFORMS }}
+        run: |
+          set -euo pipefail
+          # One line, so the value goes to the output unchanged; the preflight validates it.
+          [[ $DESKTOP_UNSIGNED_PLATFORMS != *$'\n'* ]] || {
+            echo "::error::DESKTOP_UNSIGNED_PLATFORMS must be one line (docs/release.md)"
+            exit 1
+          }
+          echo "unsigned_platforms=$DESKTOP_UNSIGNED_PLATFORMS" >>"$GITHUB_OUTPUT"
+
   preflight:
     name: Release prerequisites
+    needs: settings
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: release
@@ -80,27 +106,22 @@ jobs:
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
-      # A malformed value stops the release here, before any tag exists (docs/release.md).
+      # The value read without environment, which must also be the one `release` sees: an
+      # environment-level variable of that name is refused. A malformed value stops the release
+      # here, before any tag exists (docs/release.md).
       - name: Read the platforms released without signing
         id: unsigned
         if: steps.due.outputs.due == 'true'
         env:
-          DESKTOP_UNSIGNED_PLATFORMS: ${{ vars.DESKTOP_UNSIGNED_PLATFORMS }}
+          DESKTOP_UNSIGNED_PLATFORMS: ${{ needs.settings.outputs.unsigned_platforms }}
+          DESKTOP_UNSIGNED_PLATFORMS_IN_RELEASE: ${{ vars.DESKTOP_UNSIGNED_PLATFORMS }}
         run: node .github/workflows/release-assets.mjs unsigned "$GITHUB_OUTPUT"
-      # Presence and shape only: no value is printed, only the names of what is wrong. The Apple
-      # material is not required while macOS is released without signing; the rest always is.
+      # Presence and shape only: no value is printed, only the names of what is wrong.
       - name: Check the secrets and variables of the release environment
         if: steps.due.outputs.due == 'true'
         env:
-          MACOS_UNSIGNED: ${{ steps.unsigned.outputs.macos_unsigned }}
           CADENWAY_DEPLOY_APP_CLIENT_ID: ${{ vars.CADENWAY_DEPLOY_APP_CLIENT_ID }}
           CADENWAY_DEPLOY_APP_PRIVATE_KEY: ${{ secrets.CADENWAY_DEPLOY_APP_PRIVATE_KEY }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
-          APPLE_API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
-          APPLE_API_KEY: ${{ vars.APPLE_API_KEY }}
-          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_STAGING: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_STAGING }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD_STAGING: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD_STAGING }}
           TAURI_SIGNING_PRIVATE_KEY_PRODUCTION: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PRODUCTION }}
@@ -110,23 +131,12 @@ jobs:
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
-          names=(
-            CADENWAY_DEPLOY_APP_CLIENT_ID CADENWAY_DEPLOY_APP_PRIVATE_KEY
-            TAURI_SIGNING_PRIVATE_KEY_STAGING TAURI_SIGNING_PRIVATE_KEY_PASSWORD_STAGING
-            TAURI_SIGNING_PRIVATE_KEY_PRODUCTION TAURI_SIGNING_PRIVATE_KEY_PASSWORD_PRODUCTION
-            GPG_RELEASE_KEY_FINGERPRINT GPG_PRIVATE_KEY GPG_PASSPHRASE
-          )
-          apple=(
-            APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY
-            APPLE_API_ISSUER APPLE_API_KEY APPLE_API_PRIVATE_KEY
-          )
-          if [[ $MACOS_UNSIGNED == true ]]; then
-            echo "macOS is released without Developer ID nor notarization: the APPLE_* values are not checked."
-          else
-            names+=("${apple[@]}")
-          fi
           missing=()
-          for name in "${names[@]}"; do
+          for name in \
+            CADENWAY_DEPLOY_APP_CLIENT_ID CADENWAY_DEPLOY_APP_PRIVATE_KEY \
+            TAURI_SIGNING_PRIVATE_KEY_STAGING TAURI_SIGNING_PRIVATE_KEY_PASSWORD_STAGING \
+            TAURI_SIGNING_PRIVATE_KEY_PRODUCTION TAURI_SIGNING_PRIVATE_KEY_PASSWORD_PRODUCTION \
+            GPG_RELEASE_KEY_FINGERPRINT GPG_PRIVATE_KEY GPG_PASSPHRASE; do
             value=${!name}
             if [[ -z ${value//[[:space:]]/} ]]; then
               missing+=("$name")
@@ -138,13 +148,6 @@ jobs:
           fi
           # The shape of the variables, which are not secret; values are still not printed.
           wrong=()
-          if [[ $MACOS_UNSIGNED != true ]]; then
-            [[ $APPLE_SIGNING_IDENTITY == "Developer ID Application: "* ]] ||
-              wrong+=(APPLE_SIGNING_IDENTITY)
-            [[ $APPLE_API_ISSUER =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] ||
-              wrong+=(APPLE_API_ISSUER)
-            [[ $APPLE_API_KEY =~ ^[A-Z0-9]{10}$ ]] || wrong+=(APPLE_API_KEY)
-          fi
           [[ $GPG_RELEASE_KEY_FINGERPRINT =~ ^[0-9A-F]{40}$ ]] || wrong+=(GPG_RELEASE_KEY_FINGERPRINT)
           [[ $TAURI_SIGNING_PRIVATE_KEY_STAGING != "$TAURI_SIGNING_PRIVATE_KEY_PRODUCTION" ]] ||
             wrong+=(TAURI_SIGNING_PRIVATE_KEY_STAGING TAURI_SIGNING_PRIVATE_KEY_PRODUCTION)
@@ -153,7 +156,42 @@ jobs:
             exit 1
           fi
           echo "Every secret and variable of the release environment is present."
-      # The updater public keys are repository variables, read by both environments.
+      # Only while macOS is signed does the Apple material reach this job at all.
+      - name: Check the Apple signing secrets and variables
+        if: steps.due.outputs.due == 'true' && steps.unsigned.outputs.macos_unsigned != 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ vars.APPLE_API_KEY }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in \
+            APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+            APPLE_API_ISSUER APPLE_API_KEY APPLE_API_PRIVATE_KEY; do
+            value=${!name}
+            if [[ -z ${value//[[:space:]]/} ]]; then
+              missing+=("$name")
+            fi
+          done
+          if ((${#missing[@]} > 0)); then
+            echo "::error::A release is due but the release environment lacks: ${missing[*]}. Nothing was created; add them (docs/release.md), or list macos in DESKTOP_UNSIGNED_PLATFORMS, and re-run this workflow."
+            exit 1
+          fi
+          wrong=()
+          [[ $APPLE_SIGNING_IDENTITY == "Developer ID Application: "* ]] ||
+            wrong+=(APPLE_SIGNING_IDENTITY)
+          [[ $APPLE_API_ISSUER =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] ||
+            wrong+=(APPLE_API_ISSUER)
+          [[ $APPLE_API_KEY =~ ^[A-Z0-9]{10}$ ]] || wrong+=(APPLE_API_KEY)
+          if ((${#wrong[@]} > 0)); then
+            echo "::error::These values of the release environment are malformed: ${wrong[*]} (docs/release.md)."
+            exit 1
+          fi
+          echo "Every Apple signing secret and variable is present."      # The updater public keys are repository variables, read by both environments.
       - name: Check the updater public keys
         if: steps.due.outputs.due == 'true'
         env:
@@ -312,6 +350,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release-please.outputs.sha }}
+          persist-credentials: false # This workflow's own release helpers (github.sha), which may be newer than the released
+      # commit: a release pull request merged before a change of the helpers is released with the
+      # helpers of the run that releases it. Only these files; the application is the release's.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: release-tools
+          sparse-checkout: |
+            /.nvmrc
+            /.github/workflows/release-assets.mjs
+            /.github/workflows/windows-installers.ps1
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       # No dependency cache in a release: nothing restored from another run reaches a signed build.
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -351,7 +401,7 @@ jobs:
           TAURI_UPDATER_NEXT_PUBKEY_STAGING: ${{ vars.TAURI_UPDATER_NEXT_PUBKEY_STAGING }}
           TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION: ${{ vars.TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION }}
         run: |
-          node .github/workflows/release-assets.mjs config \
+          node release-tools/.github/workflows/release-assets.mjs config \
             "$RUNNER_TEMP/release.conf.json" "$ENVIRONMENT"
 
       - name: Build, sign and notarize
@@ -446,7 +496,7 @@ jobs:
 
       - name: Collect the assets
         run: |
-          node .github/workflows/release-assets.mjs collect \
+          node release-tools/.github/workflows/release-assets.mjs collect \
             "src-tauri/target/$TARGET/release/bundle" "$RUNNER_TEMP/assets" \
             "$ENVIRONMENT" "$VERSION" "$PLATFORM"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -500,6 +550,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release-please.outputs.sha }}
+          persist-credentials: false # This workflow's own release helpers (github.sha), which may be newer than the released
+      # commit: a release pull request merged before a change of the helpers is released with the
+      # helpers of the run that releases it. Only these files; the application is the release's.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: release-tools
+          sparse-checkout: |
+            /.nvmrc
+            /.github/workflows/release-assets.mjs
+            /.github/workflows/windows-installers.ps1
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -541,7 +603,7 @@ jobs:
             throw 'no signtool of Windows SDK 10.0.22621 or later'
           }
           $metadata = Join-Path $signing 'metadata.json'
-          node .github/workflows/release-assets.mjs signing-metadata $metadata
+          node release-tools/.github/workflows/release-assets.mjs signing-metadata $metadata
           if ($LASTEXITCODE -ne 0) { exit 1 }
           "SIGNTOOL=$($signtool.FullName)" >> $env:GITHUB_ENV
           "ARTIFACT_SIGNING_DLIB=$($dlib[0].FullName)" >> $env:GITHUB_ENV
@@ -556,7 +618,7 @@ jobs:
           TAURI_UPDATER_NEXT_PUBKEY_STAGING: ${{ vars.TAURI_UPDATER_NEXT_PUBKEY_STAGING }}
           TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION: ${{ vars.TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION }}
         run: |
-          node .github/workflows/release-assets.mjs config \
+          node release-tools/.github/workflows/release-assets.mjs config \
             "$RUNNER_TEMP/release.conf.json" "$ENVIRONMENT"
 
       - name: Build and sign
@@ -583,43 +645,19 @@ jobs:
           pnpm tauri build --ci --target "$TARGET" --bundles nsis,msi \
             "${args[@]}" --config "$RUNNER_TEMP/release.conf.json"
 
-      # The installers as users get them, and the application inside each: the executable left in
-      # the Cargo output is the unsigned one the bundler restores, so it proves nothing.
+      # The installers as users get them, and the application inside each, signed and valid
+      # (windows-installers.ps1, shared with build-windows-unsigned).
       - name: Check the Windows signatures
         shell: pwsh
         env:
           BINARY: ${{ matrix.binary }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $bundle = "src-tauri/target/$env:TARGET/release/bundle"
-          $setup = @(Get-ChildItem "$bundle/nsis/*-setup.exe")
-          $msi = @(Get-ChildItem "$bundle/msi/*.msi")
-          if ($setup.Count -ne 1 -or $msi.Count -ne 1) { throw 'expected one NSIS installer and one MSI' }
-          function Assert-Signed($file) {
-            $signature = Get-AuthenticodeSignature $file.FullName
-            if ($signature.Status -ne 'Valid') { throw "$($file.Name): $($signature.Status)" }
-            Write-Output "$($file.Name): signed by $($signature.SignerCertificate.Subject)"
-          }
-          Assert-Signed $setup[0]
-          Assert-Signed $msi[0]
-          $extracted = Join-Path $env:RUNNER_TEMP 'extracted'
-          # The MSI's files, through an administrative installation (nothing is installed).
-          $administrative = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
-            '/a', "`"$($msi[0].FullName)`"", '/qn', "TARGETDIR=`"$extracted\msi`"")
-          if ($administrative.ExitCode -ne 0) { throw "msiexec /a failed: $($administrative.ExitCode)" }
-          # The NSIS installer's files, with the runner's 7-Zip.
-          if ($null -eq (Get-Command 7z -ErrorAction SilentlyContinue)) { throw '7-Zip is not on the runner' }
-          & 7z x $setup[0].FullName "-o$extracted\nsis" -y | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "7-Zip could not extract $($setup[0].Name)" }
-          foreach ($installer in 'msi', 'nsis') {
-            $application = @(Get-ChildItem "$extracted\$installer" -Recurse -Filter "$env:BINARY.exe")
-            if ($application.Count -ne 1) { throw "$installer`: expected one $env:BINARY.exe, found $($application.Count)" }
-            Assert-Signed $application[0]
-          }
-
+          & release-tools/.github/workflows/windows-installers.ps1 -Signature Valid `
+            -Bundle "src-tauri/target/$env:TARGET/release/bundle" -Binary $env:BINARY `
+            -Extracted (Join-Path $env:RUNNER_TEMP 'extracted')
       - name: Collect the assets
         run: |
-          node .github/workflows/release-assets.mjs collect \
+          node release-tools/.github/workflows/release-assets.mjs collect \
             "src-tauri/target/$TARGET/release/bundle" "$RUNNER_TEMP/assets" \
             "$ENVIRONMENT" "$VERSION" "$PLATFORM"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -658,8 +696,10 @@ jobs:
         include:
           - environment: staging
             configs: src-tauri/tauri.updater.conf.json
+            binary: cadenway-desktop-staging
           - environment: production
             configs: src-tauri/tauri.production.conf.json src-tauri/tauri.production.updater.conf.json
+            binary: cadenway-desktop
     defaults:
       run:
         shell: bash
@@ -672,6 +712,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release-please.outputs.sha }}
+          persist-credentials: false # This workflow's own release helpers (github.sha), which may be newer than the released
+      # commit: a release pull request merged before a change of the helpers is released with the
+      # helpers of the run that releases it. Only these files; the application is the release's.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: release-tools
+          sparse-checkout: |
+            /.nvmrc
+            /.github/workflows/release-assets.mjs
+            /.github/workflows/windows-installers.ps1
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -692,7 +744,7 @@ jobs:
           TAURI_UPDATER_NEXT_PUBKEY_STAGING: ${{ vars.TAURI_UPDATER_NEXT_PUBKEY_STAGING }}
           TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION: ${{ vars.TAURI_UPDATER_NEXT_PUBKEY_PRODUCTION }}
         run: |
-          node .github/workflows/release-assets.mjs config \
+          node release-tools/.github/workflows/release-assets.mjs config \
             "$RUNNER_TEMP/release.conf.json" "$ENVIRONMENT"
 
       - name: Build with the updater signature only
@@ -719,9 +771,19 @@ jobs:
           pnpm tauri build --ci --target "$TARGET" --bundles nsis,msi \
             "${args[@]}" --config "$RUNNER_TEMP/release.conf.json"
 
+      # The same payload checks as the signed build, expecting no Authenticode signature at all:
+      # an installer signed by something else would be a surprise worth stopping for.
+      - name: Check the Windows installers are unsigned
+        shell: pwsh
+        env:
+          BINARY: ${{ matrix.binary }}
+        run: |
+          & release-tools/.github/workflows/windows-installers.ps1 -Signature NotSigned `
+            -Bundle "src-tauri/target/$env:TARGET/release/bundle" -Binary $env:BINARY `
+            -Extracted (Join-Path $env:RUNNER_TEMP 'extracted')
       - name: Collect the assets
         run: |
-          node .github/workflows/release-assets.mjs collect \
+          node release-tools/.github/workflows/release-assets.mjs collect \
             "src-tauri/target/$TARGET/release/bundle" "$RUNNER_TEMP/assets" \
             "$ENVIRONMENT" "$VERSION" "$PLATFORM"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -733,7 +795,7 @@ jobs:
 
       - name: Remove the release configuration
         if: always()
-        run: rm -f "$RUNNER_TEMP/release.conf.json"
+        run: rm -rf "$RUNNER_TEMP/extracted" "$RUNNER_TEMP/release.conf.json"
 
   assemble:
     name: Manifests, checksums, signature and provenance
@@ -766,6 +828,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release-please.outputs.sha }}
+          persist-credentials: false # This workflow's own release helpers (github.sha), which may be newer than the released
+      # commit: a release pull request merged before a change of the helpers is released with the
+      # helpers of the run that releases it. Only these files; the application is the release's.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: release-tools
+          sparse-checkout: |
+            /.nvmrc
+            /.github/workflows/release-assets.mjs
+            /.github/workflows/windows-installers.ps1
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -793,12 +867,12 @@ jobs:
           assets="$RUNNER_TEMP/assets"
           date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           for environment in staging production; do
-            node .github/workflows/release-assets.mjs manifest "$assets" "$environment" "$VERSION" \
+            node release-tools/.github/workflows/release-assets.mjs manifest "$assets" "$environment" "$VERSION" \
               "https://github.com/$REPOSITORY/releases/download/$TAG/" "$date"
           done
-          node .github/workflows/release-assets.mjs metadata "$assets" "$VERSION" \
+          node release-tools/.github/workflows/release-assets.mjs metadata "$assets" "$VERSION" \
             "$(git rev-parse HEAD)" package.json
-          node .github/workflows/release-assets.mjs checksums "$assets"
+          node release-tools/.github/workflows/release-assets.mjs checksums "$assets"
       # The release key goes into a keyring made for this step and removed with it.
       - name: Sign SHA256SUMS
         env:
@@ -828,9 +902,9 @@ jobs:
           set -euo pipefail
           assets="$RUNNER_TEMP/assets"
           (cd "$assets" && sha256sum --check --quiet SHA256SUMS)
-          node .github/workflows/release-assets.mjs check "$assets" "$VERSION"
+          node release-tools/.github/workflows/release-assets.mjs check "$assets" "$VERSION"
           mkdir -p "$RUNNER_TEMP/digests"
-          node .github/workflows/release-assets.mjs digests "$assets" "$RUNNER_TEMP/digests/release-digests.json"
+          node release-tools/.github/workflows/release-assets.mjs digests "$assets" "$RUNNER_TEMP/digests/release-digests.json"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/assets/*
@@ -865,13 +939,22 @@ jobs:
       REPOSITORY: ${{ github.repository }}
       TAG: ${{ needs.release-please.outputs.tag_name }}
     steps:
+      # This workflow's own release helpers (github.sha), which may be newer than the released
+      # commit: a release pull request merged before a change of the helpers is released with the
+      # helpers of the run that releases it. Only these files; the application is the release's.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.release-please.outputs.sha }}
+          ref: ${{ github.sha }}
+          path: release-tools
+          sparse-checkout: |
+            /.nvmrc
+            /.github/workflows/release-assets.mjs
+            /.github/workflows/windows-installers.ps1
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version-file: .nvmrc
+          node-version-file: release-tools/.nvmrc
           package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -889,7 +972,7 @@ jobs:
         run: |
           set -euo pipefail
           assets="$RUNNER_TEMP/assets"
-          node .github/workflows/release-assets.mjs verify-digests "$assets" \
+          node release-tools/.github/workflows/release-assets.mjs verify-digests "$assets" \
             "$RUNNER_TEMP/digests/release-digests.json"
           release=$(gh api "repos/$REPOSITORY/releases/$RELEASE_ID")
           [[ $(jq -r .draft <<<"$release") == true && $(jq -r .tag_name <<<"$release") == "$TAG" ]] || {
@@ -921,7 +1004,7 @@ jobs:
   publish:
     name: Publish the release
     # The assembly ran only once every build succeeded.
-    needs: [preflight, release-please, assemble, upload]
+    needs: [release-please, assemble, upload]
     if: ${{ !cancelled() && needs.assemble.result == 'success' && needs.upload.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -938,13 +1021,22 @@ jobs:
       TAG: ${{ needs.release-please.outputs.tag_name }}
       VERSION: ${{ needs.release-please.outputs.version }}
     steps:
+      # This workflow's own release helpers (github.sha), which may be newer than the released
+      # commit: a release pull request merged before a change of the helpers is released with the
+      # helpers of the run that releases it. Only these files; the application is the release's.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.release-please.outputs.sha }}
+          ref: ${{ github.sha }}
+          path: release-tools
+          sparse-checkout: |
+            /.nvmrc
+            /.github/workflows/release-assets.mjs
+            /.github/workflows/windows-installers.ps1
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version-file: .nvmrc
+          node-version-file: release-tools/.nvmrc
           package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -973,27 +1065,28 @@ jobs:
             jq -nc --arg name "$name" --arg digest "$digest" '{name: $name, digest: $digest}' >>"$checked"
           done <"$listed"
           jq -s . "$checked" >"$RUNNER_TEMP/assets.json"
-          node .github/workflows/release-assets.mjs check-digests "$VERSION" \
+          node release-tools/.github/workflows/release-assets.mjs check-digests "$VERSION" \
             "$RUNNER_TEMP/digests/release-digests.json" "$RUNNER_TEMP/assets.json"
-      # While the release is still a draft, so still editable: the notes release-please wrote, then
-      # which installers are unsigned and how to open them, added once (a re-run keeps them).
-      - name: Add the unsigned installers to the release notes
-        if: needs.preflight.outputs.unsigned != ''
-        env:
-          DESKTOP_UNSIGNED_PLATFORMS: ${{ needs.preflight.outputs.unsigned }}
+      # The notes as the draft holds them now, and as they should be published: the block on
+      # unsigned installers regenerated from the assembled release-metadata.json (its bytes as the
+      # draft holds them, checked against the recorded digest), the rest kept. Nothing is written
+      # here; the publication sends them.
+      - name: Prepare the release notes
         run: |
           set -euo pipefail
           release=$(gh api "repos/$REPOSITORY/releases/$RELEASE_ID")
-          [[ $(jq -r .draft <<<"$release") == true ]] || {
-            echo "::error::release $TAG is no longer a draft"
-            exit 1
-          }
-          jq -j '.body // ""' <<<"$release" >"$RUNNER_TEMP/notes.md"
-          node .github/workflows/release-assets.mjs notes "$RUNNER_TEMP/notes.md" \
-            "$RUNNER_TEMP/notes-unsigned.md" "$VERSION"
-          jq -n --rawfile body "$RUNNER_TEMP/notes-unsigned.md" '{body: $body}' |
-            gh api --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" --input - >/dev/null
-      # Immediately before publication: the tag still names the released commit.
+          jq -j '.body // ""' <<<"$release" >"$RUNNER_TEMP/notes-read.md"
+          id=$(awk -F'\t' '$2 == "release-metadata.json" { print $1 }' "$RUNNER_TEMP/assets.tsv")
+          [[ $id =~ ^[0-9]+$ ]] || { echo "::error::the draft has no release-metadata.json"; exit 1; }
+          gh api -H 'Accept: application/octet-stream' "repos/$REPOSITORY/releases/assets/$id" \
+            >"$RUNNER_TEMP/release-metadata.json"
+          node release-tools/.github/workflows/release-assets.mjs notes "$VERSION" \
+            "$RUNNER_TEMP/notes-read.md" "$RUNNER_TEMP/release-metadata.json" \
+            "$RUNNER_TEMP/digests/release-digests.json" "$RUNNER_TEMP/notes.md"
+      # Immediately before publication: the tag still names the released commit, and the draft's
+      # notes are still the ones read above. The release workflow is their only writer while the
+      # release is a draft: an edit made meanwhile fails the run rather than being overwritten
+      # (re-run the job to publish with it). Changed notes go in the same request that publishes.
       - name: Publish
         run: |
           set -euo pipefail
@@ -1006,8 +1099,25 @@ jobs:
             echo "::error::$TAG no longer points at the released commit"
             exit 1
           }
-          gh api --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
-            -F draft=false -f make_latest=true >/dev/null
+          release=$(gh api "repos/$REPOSITORY/releases/$RELEASE_ID")
+          [[ $(jq -r .draft <<<"$release") == true ]] || {
+            echo "::error::release $TAG is no longer a draft"
+            exit 1
+          }
+          jq -j '.body // ""' <<<"$release" >"$RUNNER_TEMP/notes-now.md"
+          cmp -s "$RUNNER_TEMP/notes-read.md" "$RUNNER_TEMP/notes-now.md" || {
+            echo "::error::the notes of $TAG changed since this job read them; re-run it"
+            exit 1
+          }
+          if cmp -s "$RUNNER_TEMP/notes-read.md" "$RUNNER_TEMP/notes.md"; then
+            gh api --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
+              -F draft=false -f make_latest=true >/dev/null
+          else
+            jq -n --rawfile body "$RUNNER_TEMP/notes.md" \
+              '{draft: false, make_latest: "true", body: $body}' |
+              gh api --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" --input - >/dev/null
+            echo "Release notes updated with the unsigned installers."
+          fi
           echo "Published $TAG."
           # With immutable releases on, publication locks the tag and the assets; Deploy refuses a
           # release without it, so say so now rather than at the first deploy.

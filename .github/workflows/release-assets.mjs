@@ -5,9 +5,10 @@
 //     Fails unless both environments' updater public keys (TAURI_UPDATER_PUBKEY_<ENV>, and
 //     TAURI_UPDATER_NEXT_PUBKEY_<ENV> when set) are well formed and none is shared.
 //   node release-assets.mjs unsigned <output file>
-//     Fails unless DESKTOP_UNSIGNED_PLATFORMS is empty or lists macos, windows or both (see
-//     unsignedPlatforms); appends `unsigned`, `macos_unsigned` and `windows_unsigned` to the job
-//     outputs file.
+//     Fails unless DESKTOP_UNSIGNED_PLATFORMS (read without environment) is empty or lists macos,
+//     windows or both (see unsignedPlatforms), and DESKTOP_UNSIGNED_PLATFORMS_IN_RELEASE (read in
+//     the release environment) is the same value (see unsignedSetting); appends `unsigned`,
+//     `macos_unsigned` and `windows_unsigned` to the job outputs file.
 //   node release-assets.mjs config <out file> <environment>
 //     Writes the configuration the release adds to a build of an environment: its updater public
 //     key (TAURI_UPDATER_PUBKEY_<ENV>, or TAURI_UPDATER_NEXT_PUBKEY_<ENV> during a rotation; both
@@ -28,10 +29,13 @@
 //     release works with (`cadenway.requires-webapp`) and, per environment, the ID of the updater
 //     key that signs its packages and of the key its shells embed (TAURI_UPDATER_PUBKEY_<ENV>,
 //     TAURI_UPDATER_NEXT_PUBKEY_<ENV>), and the systems released without platform signing
-//     (DESKTOP_UNSIGNED_PLATFORMS, as the preflight read it). The Deploy workflow reads it.
-//   node release-assets.mjs notes <body file> <out file> <version>
-//     Writes the release notes with a section on the installers DESKTOP_UNSIGNED_PLATFORMS leaves
-//     unsigned and how to open them, appended once.
+//     (DESKTOP_UNSIGNED_PLATFORMS as the preflight read it, which must be given, empty when every
+//     installer is signed). The Deploy workflow reads it.
+//   node release-assets.mjs notes <version> <body file> <metadata file> <digests file> <out file>
+//     Writes the release notes with the block on unsigned installers regenerated from the
+//     assembled release-metadata.json (checked against the digests file): any earlier block
+//     between its markers replaced, the rest kept; the notes unchanged when there is no block to
+//     write nor to remove.
 //   node release-assets.mjs checksums <dir>
 //     Writes SHA256SUMS over every asset, in the format of `sha256sum --check`.
 //   node release-assets.mjs check <dir> <version>
@@ -132,8 +136,12 @@ export const UNSIGNED_SYSTEMS = {
   windows: { platforms: ['windows-x86_64'], title: 'Windows' },
 };
 
-/** The heading of the release notes section on unsigned installers, added once. */
+/** The heading of the release notes block on unsigned installers. */
 export const UNSIGNED_NOTES_HEADING = '## Unsigned installers';
+
+/** The markers around that block, which the release regenerates on every run. */
+export const UNSIGNED_NOTES_BEGIN = '<!-- cadenway:unsigned-installers -->';
+export const UNSIGNED_NOTES_END = '<!-- /cadenway:unsigned-installers -->';
 
 /** Microsoft's RFC 3161 time-stamping service for Artifact Signing. */
 export const TIMESTAMP_URL = 'http://timestamp.acs.microsoft.com';
@@ -417,6 +425,30 @@ export function unsignedPlatforms(value) {
 }
 
 /**
+ * The value of DESKTOP_UNSIGNED_PLATFORMS a release uses. The `vars` context merges environment,
+ * repository and organization variables, the lowest level winning, and no token of the workflow
+ * may read the repository level alone (GITHUB_TOKEN has no Variables permission). So the release
+ * reads it twice: in a job without environment (`repository`: the repository's value, or the
+ * organization's when the repository has none) and in the `release` environment (`release`).
+ * Different values mean an environment-level variable overrides the repository's: refused. The
+ * value used is the one without environment, never an environment's.
+ *
+ * @param {{ repository: string | undefined, release: string | undefined }} views
+ * @returns {string[]}
+ */
+export function unsignedSetting({ repository, release }) {
+  if (repository === undefined || release === undefined) {
+    throw new Error(`both reads of ${UNSIGNED_VARIABLE} are needed`);
+  }
+  if (repository !== release) {
+    throw new Error(
+      `${UNSIGNED_VARIABLE} of the release environment differs from the repository's: delete the environment-level variable (docs/release.md)`,
+    );
+  }
+  return unsignedPlatforms(repository);
+}
+
+/**
  * The job outputs of the preflight: the systems as one sorted, comma-separated value, and whether
  * each system is unsigned, `true` or `false`.
  *
@@ -472,23 +504,75 @@ export function unsignedNotes(unsigned, version) {
     lines.push('', `### ${UNSIGNED_SYSTEMS[system].title}`, '', ...installers(system), '');
     lines.push(...how[system]);
   }
-  return `${lines.join('\n')}\n`;
+  return `${[UNSIGNED_NOTES_BEGIN, ...lines, UNSIGNED_NOTES_END].join('\n')}\n`;
 }
 
 /**
- * The release notes with the section on unsigned installers appended, once: notes that already
- * hold it (a re-run) are kept as they are.
+ * The release notes with the generated block on unsigned installers: every block between the
+ * markers is removed, whatever it holds now (an older or edited copy), then the block of these
+ * systems is appended; the rest of the notes is kept, line endings made LF. Notes without a block
+ * and with nothing to add are returned as they are. A heading without the markers is someone's own
+ * text: it stays, and the block is still added. Unbalanced markers are refused rather than guessed.
  *
- * @param {string} body The notes release-please wrote.
+ * @param {string} body The notes of the draft.
  * @param {string[]} unsigned
  * @param {string} version
  * @returns {string}
  */
 export function releaseNotes(body, unsigned, version) {
-  const section = unsignedNotes(unsigned, version);
-  const notes = body ?? '';
-  if (section === '' || notes.split('\n').includes(UNSIGNED_NOTES_HEADING)) return notes;
-  return notes.trim() === '' ? section : `${notes.trimEnd()}\n\n${section}`;
+  const block = unsignedNotes(unsigned, version);
+  const original = body ?? '';
+  if (
+    block === '' &&
+    !original.includes(UNSIGNED_NOTES_BEGIN) &&
+    !original.includes(UNSIGNED_NOTES_END)
+  ) {
+    return original;
+  }
+  let rest = original.replace(/\r\n?/g, '\n');
+  const unbalanced = new Error(
+    `the release notes hold an unbalanced ${UNSIGNED_NOTES_BEGIN} or ${UNSIGNED_NOTES_END} marker: fix them by hand in the draft, then re-run`,
+  );
+  for (;;) {
+    const begin = rest.indexOf(UNSIGNED_NOTES_BEGIN);
+    const end = rest.indexOf(UNSIGNED_NOTES_END);
+    if (begin < 0 && end < 0) break;
+    if (begin < 0 || end < begin) throw unbalanced;
+    const nested = rest.indexOf(UNSIGNED_NOTES_BEGIN, begin + UNSIGNED_NOTES_BEGIN.length);
+    if (nested >= 0 && nested < end) throw unbalanced;
+    // The block goes with the blank lines around it; the notes on each side keep one between them.
+    const before = rest.slice(0, begin).replace(/\n+$/, '');
+    const after = rest.slice(end + UNSIGNED_NOTES_END.length).replace(/^\n+/, '');
+    rest = before !== '' && after !== '' ? `${before}\n\n${after}` : `${before}${after}`;
+  }
+  const kept = rest.trimEnd();
+  if (block === '') return kept === '' ? '' : `${kept}\n`;
+  return kept === '' ? block : `${kept}\n\n${block}`;
+}
+
+/**
+ * The release notes of the draft from the assembled release-metadata.json: the bytes the assembly
+ * recorded (their SHA-256 must be the one of the digests file), of this version, whose `unsigned`
+ * list says which block the notes get.
+ *
+ * @param {{ version: string, body: string, metadata: Buffer, digests: Record<string, string> }} inputs
+ * @returns {string}
+ */
+export function notesFromMetadata({ version, body, metadata, digests }) {
+  releaseVersion(version);
+  const digest = createHash('sha256').update(metadata).digest('hex');
+  if (digests[METADATA] === undefined || digests[METADATA] !== digest) {
+    throw new Error(`${METADATA} is not the assembled one`);
+  }
+  const described = JSON.parse(metadata.toString('utf8'));
+  if (described?.version !== version)
+    throw new Error(`${METADATA} is not the metadata of ${version}`);
+  if (!Array.isArray(described.unsigned)) throw new Error(`${METADATA} has no unsigned list`);
+  const unsigned = unsignedPlatforms(described.unsigned.join(','));
+  if (unsigned.join(',') !== described.unsigned.join(',')) {
+    throw new Error(`the unsigned list of ${METADATA} is not sorted`);
+  }
+  return releaseNotes(body, unsigned, version);
 }
 
 /**
@@ -774,6 +858,12 @@ export function checkDigests(version, expected, assets) {
  */
 function main([command, ...args]) {
   const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
+  // A variable the workflow must pass, empty or not: its absence is a mistake, not a default.
+  const given = (name) => {
+    const value = process.env[name];
+    if (value === undefined) throw new Error(`${name} is not given`);
+    return value;
+  };
   switch (command) {
     case 'config': {
       const [out, environment] = args;
@@ -834,7 +924,7 @@ function main([command, ...args]) {
         commit,
         packageJson: readJson(packageFile),
         keys: updaterKeys(process.env),
-        unsigned: unsignedPlatforms(process.env[UNSIGNED_VARIABLE]),
+        unsigned: unsignedPlatforms(given(UNSIGNED_VARIABLE)),
       });
       writeFileSync(join(dir, METADATA), `${JSON.stringify(metadata, null, 2)}\n`);
       const unsigned =
@@ -846,7 +936,10 @@ function main([command, ...args]) {
     }
     case 'unsigned': {
       const [out] = args;
-      const unsigned = unsignedPlatforms(process.env[UNSIGNED_VARIABLE]);
+      const unsigned = unsignedSetting({
+        repository: process.env[UNSIGNED_VARIABLE],
+        release: process.env[`${UNSIGNED_VARIABLE}_IN_RELEASE`],
+      });
       appendFileSync(out, unsignedOutputs(unsigned));
       if (unsigned.length === 0) {
         console.log('Every installer is signed for its operating system.');
@@ -859,14 +952,18 @@ function main([command, ...args]) {
       break;
     }
     case 'notes': {
-      const [bodyFile, out, version] = args;
-      const notes = releaseNotes(
-        readFileSync(bodyFile, 'utf8'),
-        unsignedPlatforms(process.env[UNSIGNED_VARIABLE]),
-        releaseVersion(version),
-      );
+      const [version, bodyFile, metadataFile, digestsFile, out] = args;
+      const body = readFileSync(bodyFile, 'utf8');
+      const notes = notesFromMetadata({
+        version,
+        body,
+        metadata: readFileSync(metadataFile),
+        digests: readJson(digestsFile),
+      });
       writeFileSync(out, notes);
-      console.log('release notes with the unsigned installers');
+      console.log(
+        notes === body ? 'the release notes stay as they are' : 'release notes regenerated',
+      );
       break;
     }
     case 'checksums': {
